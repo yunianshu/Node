@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from core.workflow_state import load_review_status, read_text_length, scan_one_chapter, analyze_chapter_text, load_quality_rules, atomic_write_json
-from core.review_quality import (review_quality_settings, read_manuscript, review_matches_text,
-                                evaluate_review_quality_gate)
+from core.workflow_state import atomic_write_json, manuscript_review_issues, scan_one_chapter
+from core.review_quality import read_manuscript, review_matches_text, review_min_score_for_chapter
 from core.ai_flavor_detector import check_text_ai_gate
 
 
@@ -17,33 +16,16 @@ def _atomic_write_text(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
-def _atomic_copy_text(source: Path, target: Path) -> None:
-    _atomic_write_text(target, source.read_text(encoding="utf-8", errors="ignore"))
-
-
 def draft_min_score(rt, chapter: int | None = None) -> float:
-    """返回正文通过门禁的最低评分。
-
-    G10 黄金三章专项门禁：第1-3章使用更高阈值（golden_chapter_min_score），
-    因为前3章决定全书追读率。后续章节使用标准 min_score。
-    """
-    settings = review_quality_settings(rt.CONFIG)
-    base = settings["review_min_score"]
-    if chapter is not None and chapter <= 3:
-        golden = settings["golden_chapter_min_score"]
-        return max(base, golden)
-    return base
+    return review_min_score_for_chapter(rt.CONFIG, chapter)
 
 
 def draft_gate_passed(rt, chapter: int) -> bool:
-    _, _, _, ok = load_review_status(rt._review_file(chapter), draft_min_score(rt, chapter))
     source = rt._draft_file(chapter)
-    if not ok or not source.exists():
+    if not source.exists():
         return False
     data = rt._load_json_file(rt._review_file(chapter))
-    return (data.get("status") == "completed" and data.get("verdict") == "通过"
-            and review_matches_text(data, read_manuscript(source))
-            and evaluate_review_quality_gate(data, data.get("local_analysis", {}), rt.CONFIG)["passed"])
+    return not manuscript_review_issues(data, read_manuscript(source), chapter, rt.CONFIG, rt.NOVELS_DIR)
 
 
 def promote_draft_to_final(rt, chapter: int) -> bool:
@@ -52,26 +34,25 @@ def promote_draft_to_final(rt, chapter: int) -> bool:
     if not source.exists():
         return False
     text = read_manuscript(source)
-    if not draft_gate_passed(rt, chapter):
-        return False
     review = rt._load_json_file(rt._review_file(chapter))
-    if not review_matches_text(review, text):
-        return False
-    if not analyze_chapter_text(text, rules=load_quality_rules(rt.NOVELS_DIR))[2]:
-        return False
-    gate = check_text_ai_gate(text, project=rt.NOVELS_DIR)
-    if not gate["passed"]:
-        rt.log(f"[Coordinator] 第{chapter}章发布前AI硬门失败：{gate['reasons']}")
+    reasons = manuscript_review_issues(review, text, chapter, rt.CONFIG, rt.NOVELS_DIR)
+    if reasons:
+        if isinstance(review, dict) and review.get("verdict") == "通过" and review_matches_text(review, text):
+            record_final_gate_failure(rt, chapter, reasons)
+        rt.log(f"[Coordinator] 第{chapter}章发布前校验失败，需复审：{reasons}")
         return False
     previous = read_manuscript(target) if target.exists() else None
+    if previous == text:
+        return True
     _atomic_write_text(target, text)
-    post_gate = check_text_ai_gate(read_manuscript(target), project=rt.NOVELS_DIR)
-    if not post_gate["passed"]:
-        record_final_gate_failure(rt, chapter, post_gate["reasons"])
+    published = read_manuscript(target)
+    post_gate = check_text_ai_gate(published, project=rt.NOVELS_DIR)
+    if not post_gate["passed"] or published != text:
         if previous is not None:
             _atomic_write_text(target, previous)
         else:
             target.unlink()
+        record_final_gate_failure(rt, chapter, post_gate["reasons"] or ["终稿与送审正文不一致"])
         rt.log(f"[Coordinator] 第{chapter}章落盘后AI复检失败，停止流程")
         return False
     rt.log(f"[Coordinator] 第{chapter}章初稿审查通过，已写入终稿 -> {target}")
@@ -98,14 +79,17 @@ def record_final_gate_failure(rt, chapter: int, reasons: list[str]) -> None:
 
 def _review_current(rt, chapter: int, reviews: list[dict], round_no: int, attempt: int,
                     label: str = "") -> bool:
-    rc = rt.run_script("reviewer.py", "--chapter", str(chapter), "--force")
+    rc = rt.run_script("reviewer.py", "--chapter", str(chapter), "--force", "--no-refresh")
     data = rt._load_json_file(rt._review_file(chapter))
+    if not isinstance(data, dict):
+        data = {}
     feedback = rt._review_feedback(data, chapter, "draft", round_no, attempt, label=label)
     feedback["execution_failed"] = rc != 0
     feedback["reviewer_exit_code"] = rc
     if rc != 0:
         feedback["report_status"] = data.get("status", "missing")
         feedback["status"] = "reviewer_failed"
+        feedback["edits"] = []
     reviews.append(feedback)
     rt._write_gate_feedback(chapter, "draft", reviews, round_no)
     return rc == 0 and draft_gate_passed(rt, chapter)
@@ -164,10 +148,20 @@ def process_draft_gate(rt, chapter: int) -> bool:
     enable_polisher = bool(rt.CONFIG.get("polisher", {}).get("enabled", True))
     polish_threshold = float(rt.CONFIG.get("polisher", {}).get("threshold", 8.0))
     reviews: list[dict] = []
+
+    def stop_blocked_revision() -> bool:
+        # 审稿已耗尽语义重试且无可用补丁，避免向 Writer 发送无效任务或恢复旧稿。
+        rt.log(f"[Coordinator] 第{chapter}章审稿没有可执行的定位修订，保留原稿，请核对报告后重新审查")
+        report = rt._write_failure_report(chapter, "draft", reviews)
+        rt._push_gate_failure(chapter, "初稿审查", report)
+        return False
+
     feedback_file = None
     if rt._draft_file(chapter).exists():
         if _review_current(rt, chapter, reviews, 1, 0, label="existing_draft"):
             return promote_draft_to_final(rt, chapter)
+        if reviews[-1].get("revision_blocked"):
+            return stop_blocked_revision()
         feedback_file = rt._write_gate_feedback(chapter, "draft", reviews, 1)
 
     for round_no in range(1, max_rounds + 1):
@@ -194,6 +188,8 @@ def process_draft_gate(rt, chapter: int) -> bool:
                 continue
             passed = _review_current(rt, chapter, reviews, round_no, attempt)
             feedback_file = rt._write_gate_feedback(chapter, "draft", reviews, round_no)
+            if reviews[-1].get("revision_blocked"):
+                return stop_blocked_revision()
             if reviews[-1]["execution_failed"]:
                 continue
 

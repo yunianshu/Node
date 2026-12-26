@@ -225,7 +225,7 @@ def test_coordinator_one_chapter_with_mock_models(project, monkeypatch):
         return 0 if reviewer.review_chapter(4)["status"] == "completed" else 1
     monkeypatch.setattr(coordinator, "run_script", run_script)
     monkeypatch.setattr(coordinator, "ensure_outline_lookahead", lambda *args: (True, None))
-    monkeypatch.setattr(coordinator, "_extract_post_chapter_states", lambda *args: None)
+    monkeypatch.setattr(coordinator, "_extract_post_chapter_states", lambda *args: True)
     assert coordinator.run_serial_quality_workflow(4, 4)
     assert calls == ["writer.py", "reviewer.py"]
     assert (root / "chapters/final/chapter_0004.txt").read_text(encoding="utf-8") == text

@@ -12,8 +12,11 @@ from pathlib import Path
 from typing import Dict, Iterable
 
 from core.novel_config import load_config
-from core.review_quality import review_quality_settings, read_manuscript, review_matches_text
-from core.ai_flavor_detector import check_text_ai_gate
+from core.review_quality import (
+    content_sha256, evaluate_review_quality_gate, read_manuscript, review_matches_text,
+    review_min_score_for_chapter,
+)
+from core.ai_flavor_detector import check_text_ai_gate, load_lexicon
 
 MIN_CHAPTER_WORDS = 5000
 MAX_CHAPTER_WORDS = 12000
@@ -25,7 +28,7 @@ MIN_PARAGRAPHS = 20
 MAX_DUPLICATE_PARAGRAPH_RATIO = 0.25
 MAX_SIMILAR_PARAGRAPH_RATIO = 0.20
 SIMILAR_PARAGRAPH_THRESHOLD = 0.88
-VALID_ENDINGS = tuple('。！？.!?」”’）】』》\"\'*`')
+VALID_ENDINGS = tuple('。！？.!?…」”’）】』》\"\'*`')
 FORBIDDEN_PHRASES = (
     "无法生成",
     "作为AI",
@@ -113,7 +116,7 @@ def list_outline_chapters(base_dir: Path) -> list[dict]:
             data = json.loads(chapter_file.read_text(encoding="utf-8"))
         except Exception as exc:
             continue
-        if isinstance(data.get("chapter_number"), int):
+        if isinstance(data, dict) and isinstance(data.get("chapter_number"), int):
             results.append(data)
     return sorted(results, key=lambda item: item.get("chapter_number", 0))
 
@@ -127,7 +130,7 @@ def outline_exists(base_dir: Path, chapter: int) -> bool:
         data = json.loads(chapter_file.read_text(encoding="utf-8"))
     except Exception as exc:
         return False
-    return data.get("chapter_number") == chapter
+    return isinstance(data, dict) and data.get("chapter_number") == chapter
 
 
 def outline_completed_count(base_dir: Path, start: int, end: int) -> int:
@@ -196,11 +199,12 @@ def is_valid_chapter_text(text: str) -> bool:
     return analyze_chapter_text(text)[2]
 
 
-def load_quality_rules(base_dir: Path | None = None) -> dict:
+def load_quality_rules(base_dir: Path | None = None, *, config: dict | None = None) -> dict:
     rules = dict(DEFAULT_QUALITY_RULES)
-    if base_dir is None:
-        return rules
-    config = load_config(base_dir)
+    if config is None:
+        if base_dir is None:
+            return rules
+        config = load_config(base_dir)
     quality = config.get("quality", {})
     if isinstance(quality, dict):
         rules.update({key: value for key, value in quality.items() if value is not None})
@@ -255,14 +259,14 @@ def _jaccard_similarity(left: str, right: str) -> float:
     return len(left_grams & right_grams) / len(left_grams | right_grams)
 
 
-def _similar_paragraph_ratio(lines: list[str]) -> float:
+def _similar_paragraph_ratio(lines: list[str], threshold: float = SIMILAR_PARAGRAPH_THRESHOLD) -> float:
     paragraphs = [line for line in lines if _is_similarity_candidate(line)]
     if len(paragraphs) < 2:
         return 0.0
     similar_pairs = 0
     for index, paragraph in enumerate(paragraphs[:-1]):
         for other in paragraphs[index + 1:index + 4]:
-            if _jaccard_similarity(paragraph, other) >= SIMILAR_PARAGRAPH_THRESHOLD:
+            if _jaccard_similarity(paragraph, other) >= threshold:
                 similar_pairs += 1
                 break
     return similar_pairs / max(1, len(paragraphs) - 1)
@@ -283,6 +287,7 @@ def analyze_chapter_text(text: str, exists: bool = True, rules: dict | None = No
     min_paragraphs = int(rules.get("min_paragraphs", MIN_PARAGRAPHS))
     duplicate_ratio = float(rules.get("max_duplicate_paragraph_ratio", MAX_DUPLICATE_PARAGRAPH_RATIO))
     similar_ratio = float(rules.get("max_similar_paragraph_ratio", MAX_SIMILAR_PARAGRAPH_RATIO))
+    similar_threshold = float(rules.get("similar_paragraph_threshold", SIMILAR_PARAGRAPH_THRESHOLD))
 
     if length < min_words:
         issues.append("length_too_short")
@@ -302,7 +307,7 @@ def analyze_chapter_text(text: str, exists: bool = True, rules: dict | None = No
             break
     if _duplicate_paragraph_ratio(lines) > duplicate_ratio:
         issues.append("duplicate_paragraphs")
-    if _similar_paragraph_ratio(lines) > similar_ratio:
+    if _similar_paragraph_ratio(lines, similar_threshold) > similar_ratio:
         issues.append("similar_paragraphs")
 
     if not issues:
@@ -319,7 +324,7 @@ def read_text_length(path: Path) -> tuple[bool, int, bool]:
     if not path.exists():
         return False, 0, False
     try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
+        text = read_manuscript(path)
     except Exception as exc:
         return True, 0, False
     length, _, ok, _ = analyze_chapter_text(text)
@@ -340,14 +345,8 @@ def grade_chapter_words(length: int, exists: bool = True, rules: dict | None = N
 
 
 def load_text_quality(path: Path, rules: dict | None = None) -> tuple[bool, int, str, bool, list[str]]:
-    if not path.exists():
-        return False, 0, "missing", False, ["missing"]
-    try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
-    except Exception as exc:
-        return True, 0, "hard_fail", False, ["read_error"]
-    length, grade, ok, issues = analyze_chapter_text(text, rules=rules)
-    return True, length, grade, ok, issues
+    _, structure = _scan_text(path, rules or DEFAULT_QUALITY_RULES)
+    return structure[1] != "missing", *structure
 
 
 def load_review_status(path: Path, min_score: float = 8.5) -> tuple[bool, str, float | None, bool]:
@@ -358,6 +357,10 @@ def load_review_status(path: Path, min_score: float = 8.5) -> tuple[bool, str, f
     except Exception as exc:
         return True, "invalid_json", None, False
 
+    return _review_status(data, min_score)
+
+
+def _review_status(data: dict, min_score: float) -> tuple[bool, str, float | None, bool]:
     if not isinstance(data, dict):
         return True, "invalid_object", None, False
     status = data.get("status", "")
@@ -371,6 +374,8 @@ def load_review_status(path: Path, min_score: float = 8.5) -> tuple[bool, str, f
     quality_gate_ok = isinstance(quality_gate, dict) and quality_gate.get("passed") is True
     if not quality_gate_ok:
         return True, "quality_gate_failed", score_value, False
+    if status == "completed" and score_value is not None and score_value < min_score:
+        return True, "score_below_threshold", score_value, False
     ok = (
         status == "completed"
         and verdict == "通过"
@@ -384,6 +389,7 @@ def load_outline_review_status(
     path: Path,
     min_score: float = 8.5,
     require_quality_gate: bool = False,
+    expected_chapter: int | None = None,
 ) -> tuple[bool, str, float | None, bool]:
     if not path.exists():
         return False, "missing", None, False
@@ -392,6 +398,8 @@ def load_outline_review_status(
     except Exception as exc:
         return True, "invalid_json", None, False
 
+    if not isinstance(data, dict):
+        return True, "invalid_object", None, False
     status = data.get("status", "")
     score = data.get("overall_score")
     score_value = score if isinstance(score, (int, float)) else None
@@ -406,9 +414,11 @@ def load_outline_review_status(
         )
     ok = (
         status == "completed"
-        and verdict not in {"需重写", "需修改"}
-        and score_value is not None
-        and score_value >= min_score
+        and verdict == "通过"
+        and (expected_chapter is None or data.get("chapter_number") == expected_chapter)
+        and data.get("design_gate_passed") is not False
+        and type(score_value) in (float, int)
+        and min_score <= score_value <= 10
         and quality_gate_ok
     )
     return True, status or "unknown", score_value, ok
@@ -419,17 +429,6 @@ def _is_older_than(path: Path, reference: Path, tolerance_seconds: float = 0.5) 
         return False
     try:
         return path.stat().st_mtime + tolerance_seconds < reference.stat().st_mtime
-    except OSError:
-        return False
-
-
-def _same_text_file(left: Path, right: Path) -> bool:
-    if not left.exists() or not right.exists():
-        return False
-    try:
-        if left.stat().st_size != right.stat().st_size:
-            return False
-        return left.read_text(encoding="utf-8", errors="ignore") == right.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return False
 
@@ -452,7 +451,7 @@ def validate_review_schema(data: dict) -> list[str]:
     score = data.get("overall_score")
     if type(score) not in (int, float) or not math.isfinite(score) or not 0 <= score <= 10:
         errors.append("invalid_score")
-    if data.get("verdict") not in {"通过", "需修改", "需重写"}:
+    if data.get("verdict") not in ("通过", "需修改", "需重写"):
         errors.append("invalid_verdict")
     if not isinstance(data.get("summary"), str) or not data["summary"].strip():
         errors.append("missing_summary")
@@ -461,20 +460,64 @@ def validate_review_schema(data: dict) -> list[str]:
     return errors
 
 
-def scan_one_chapter(base_dir: Path, chapter: int, rules: dict | None = None) -> ChapterStatus:
-    rules = rules or load_quality_rules(base_dir)
+def manuscript_review_issues(
+    data: dict, text: str, chapter: int, config: dict, project: Path,
+    *, structure: tuple[int, str, bool, list[str]] | None = None,
+) -> list[str]:
+    """按当前门槛、原文和本地规则复核已保存的报告，不信任历史通过标记。"""
+    _, status, _, ok = _review_status(data, review_min_score_for_chapter(config, chapter))
+    if not ok:
+        return [status]
+    if data.get("chapter_number") != chapter or not review_matches_text(data, text):
+        return ["stale_review"]
+    gate = evaluate_review_quality_gate(data, data.get("local_analysis"), config, chapter=chapter)
+    if not gate["passed"]:
+        return gate["reasons"]
+    if structure is None:
+        structure = analyze_chapter_text(text, rules=load_quality_rules(config=config))
+    if not structure[2]:
+        return structure[3]
+    ai_gate = check_text_ai_gate(text, project=project)
+    return [] if ai_gate["passed"] else (ai_gate["reasons"] or ["ai_gate_failed"])
+
+
+def _scan_text(path: Path, rules: dict) -> tuple[str | None, tuple[int, str, bool, list[str]]]:
+    try:
+        text = read_manuscript(path)
+    except FileNotFoundError:
+        return None, (0, "missing", False, ["missing"])
+    except (OSError, UnicodeError):
+        return None, (0, "hard_fail", False, ["read_error"])
+    return text, analyze_chapter_text(text, rules=rules)
+
+
+def scan_one_chapter(base_dir: Path, chapter: int, rules: dict | None = None,
+                     *, config: dict | None = None) -> ChapterStatus:
+    if config is None:
+        config = load_config(base_dir)
+    rules = rules or load_quality_rules(config=config)
     draft_file = draft_dir(base_dir) / f"chapter_{chapter:04d}.txt"
     final_file = final_dir(base_dir) / f"chapter_{chapter:04d}.txt"
     review_file = review_dir(base_dir) / f"chapter_{chapter:04d}_review.json"
     outline_file = outline_chapter_path(base_dir, chapter)
     outline_review_file = outline_review_path(base_dir, chapter)
-    config = load_config(base_dir)
     outline_min_score = float(config.get("outline_reviewer", {}).get("min_score", 8.5))
-    review_min_score = review_quality_settings(config)["review_min_score"]
-
-    draft_exists, draft_words, draft_grade, draft_ok, draft_issues = load_text_quality(draft_file, rules)
-    final_exists, final_words, final_grade, final_length_ok, final_issues = load_text_quality(final_file, rules)
-    review_exists, review_status, review_score, review_ok = load_review_status(review_file, review_min_score)
+    draft, draft_structure = _scan_text(draft_file, rules)
+    final, final_structure = _scan_text(final_file, rules)
+    draft_words, draft_grade, draft_ok, draft_issues = draft_structure
+    final_words, final_grade, final_length_ok, final_issues = final_structure
+    draft_exists = draft_grade != "missing"
+    final_exists = final_grade != "missing"
+    try:
+        data = json.loads(review_file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        review_exists, review_status, review_score, review_ok = False, "missing", None, False
+    except (OSError, ValueError):
+        review_exists, review_status, review_score, review_ok = True, "invalid_json", None, False
+    else:
+        review_exists, review_status, review_score, review_ok = _review_status(
+            data, review_min_score_for_chapter(config, chapter)
+        )
     gate_cfg = config.get("outline_quality_gate", {})
     require_outline_quality_gate = bool(
         isinstance(gate_cfg, dict) and gate_cfg.get("enabled", False)
@@ -482,30 +525,31 @@ def scan_one_chapter(base_dir: Path, chapter: int, rules: dict | None = None) ->
     outline_review_exists, outline_review_status, outline_review_score, outline_review_ok = load_outline_review_status(
         outline_review_file,
         outline_min_score,
-        require_quality_gate=require_outline_quality_gate,
+        require_quality_gate=require_outline_quality_gate, expected_chapter=chapter,
     )
-    manuscript_file = draft_file if draft_exists else final_file
-    if review_ok and (not manuscript_file.exists() or not review_matches_text(
-        json.loads(review_file.read_text(encoding="utf-8")), read_manuscript(manuscript_file)
-    )):
-        review_status = "stale_review"
-        review_ok = False
-    if outline_review_ok and _is_older_than(outline_review_file, outline_file):
+    if review_ok:
+        manuscript = draft if draft_exists else final
+        review_issues = manuscript_review_issues(
+            data, manuscript, chapter, config, base_dir,
+            structure=draft_structure if draft_exists else final_structure,
+        ) if manuscript is not None else ["stale_review"]
+        if review_issues:
+            review_status = review_issues[0]
+            review_ok = False
+    else:
+        review_issues = [review_status]
+    if outline_review_ok and (not outline_exists(base_dir, chapter) or _is_older_than(outline_review_file, outline_file)):
         outline_review_status = "stale_outline_review"
         outline_review_ok = False
 
-    final_matches_draft = (not draft_exists) or _same_text_file(final_file, draft_file)
+    final_matches_draft = (not draft_exists) or final == draft
     final_ok = final_exists and final_length_ok and review_ok and final_matches_draft
-    if final_ok and not check_text_ai_gate(read_manuscript(final_file), project=base_dir)["passed"]:
-        final_ok = False
-        final_issues.append("ai_gate_failed")
 
     failed_reason = ""
     if draft_exists and not draft_ok:
         failed_reason = "draft_" + ",".join(draft_issues)
     if review_exists and not review_ok:
         failed_reason = review_status
-    review_issues = [] if review_ok else [review_status]
     outline_review_issues = [] if outline_review_ok else [outline_review_status]
     if final_exists and not final_length_ok:
         failed_reason = "final_" + ",".join(final_issues)
@@ -539,19 +583,31 @@ def scan_one_chapter(base_dir: Path, chapter: int, rules: dict | None = None) ->
     )
 
 
-def _chapter_inputs(base_dir: Path, chapter: int) -> dict:
-    paths = {
-        "draft": draft_dir(base_dir) / f"chapter_{chapter:04d}.txt",
-        "final": final_dir(base_dir) / f"chapter_{chapter:04d}.txt",
-        "review": review_dir(base_dir) / f"chapter_{chapter:04d}_review.json",
-    }
-    result = {}
-    for name, path in paths.items():
-        if path.exists():
-            stat = path.stat()
-            result[name] = {"mtime": stat.st_mtime, "size": stat.st_size}
-        else:
-            result[name] = {"mtime": 0, "size": 0}
+def _chapter_inputs(base_dir: Path, start: int, end: int) -> dict[int, dict]:
+    """一次枚举已有产物，避免对后面尚未开写的每章反复查询五个路径。"""
+    result: dict[int, dict] = {}
+    for directory, suffix in (
+        (draft_dir(base_dir), ".txt"), (final_dir(base_dir), ".txt"),
+        (review_dir(base_dir), "_review.json"), (outline_dir(base_dir), ".json"),
+        (outline_review_dir(base_dir), "_review.json"),
+    ):
+        if not directory.is_dir():
+            continue
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not entry.name.startswith("chapter_") or not entry.name.endswith(suffix):
+                    continue
+                number = entry.name[len("chapter_"):-len(suffix)]
+                if (not number.isdecimal() or not start <= int(number) <= end
+                        or number != f"{int(number):04d}"):
+                    continue
+                try:
+                    stat = entry.stat()
+                except FileNotFoundError:
+                    continue
+                result.setdefault(int(number), {})[directory.name] = [
+                    stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino,
+                ]
     return result
 
 
@@ -561,26 +617,42 @@ def _status_from_dict(data: dict) -> ChapterStatus:
 
 
 def scan_chapter_status(base_dir: Path, start: int, end: int, use_cache: bool = False) -> Dict[int, ChapterStatus]:
-    rules = load_quality_rules(base_dir)
+    config = load_config(base_dir)
+    rules = load_quality_rules(config=config)
     if not use_cache:
-        return {chapter: scan_one_chapter(base_dir, chapter, rules) for chapter in range(start, end + 1)}
+        return {chapter: scan_one_chapter(base_dir, chapter, rules, config=config) for chapter in range(start, end + 1)}
 
     cache_file = status_cache_path(base_dir)
+    # 不把原始配置（可能含密钥）写入缓存；版本号用于淘汰旧判定逻辑。
+    policy = content_sha256(json.dumps([2, config, load_lexicon(base_dir)], sort_keys=True))
     try:
-        cache = json.loads(cache_file.read_text(encoding="utf-8")) if cache_file.exists() else {"chapters": {}}
-    except Exception as exc:
-        cache = {"chapters": {}}
+        cache = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cache = {}
+    if not isinstance(cache, dict) or cache.get("policy") != policy or not isinstance(cache.get("chapters"), dict):
+        cache = {"policy": policy, "chapters": {}}
     chapters = cache.setdefault("chapters", {})
     statuses: dict[int, ChapterStatus] = {}
+    files = _chapter_inputs(base_dir, start, end)
     changed = False
     for chapter in range(start, end + 1):
         key = f"{chapter:04d}"
-        inputs = _chapter_inputs(base_dir, chapter)
+        inputs = files.get(chapter)
+        if not inputs:
+            statuses[chapter] = ChapterStatus(
+                chapter, draft_issues=["missing"], final_issues=["missing"],
+                review_issues=["missing"], outline_review_issues=["missing"], updated_at=now_text(),
+            )
+            if key in chapters:
+                del chapters[key]
+                changed = True
+            continue
         cached = chapters.get(key)
-        if cached and cached.get("inputs") == inputs:
+        if (isinstance(cached, dict) and cached.get("inputs") == inputs
+                and isinstance(cached.get("status"), dict) and cached["status"].get("chapter") == chapter):
             statuses[chapter] = _status_from_dict(cached["status"])
             continue
-        status = scan_one_chapter(base_dir, chapter, rules)
+        status = scan_one_chapter(base_dir, chapter, rules, config=config)
         statuses[chapter] = status
         chapters[key] = {"inputs": inputs, "status": asdict(status)}
         changed = True

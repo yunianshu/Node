@@ -66,7 +66,7 @@ config/premise → Planner → world.json + characters.json (+ media)
    全书末章 → G16 结尾收束检查(伏笔回收率 + 弧线终点)
                           ↓
    整本终审 book_reviewer(segment 10章 → volume 50章 → final)
-     不达标 → 关系线/烟火气修复回灌大纲 → 清正文 → 断点续跑重写
+     不达标 → 报告原因；显式启用返修时先生成候选，全部过门再切换
                           ↓
    总结报告 + story_flow_audit + 微信推送「完成」
 ```
@@ -114,6 +114,14 @@ python scripts/maintenance/portable_check.py --project "projects/<book_id>"
 
 常用 `coordinator.py` 开关:`--skip-planner`(复用世界/角色)、`--outline-lookahead`(大纲提前窗口，默认10章)、`--force-book-review`(忽略终审缓存)、`--skip-book-review`(仅调试)。
 
+### 续跑、返修与终审
+
+- 指定局部范围只写该范围的章节及 `reports/book_review_SSSS_EEEE/` 下的本地扫描与摘要。局部运行不覆盖全书进度和整书终审，不发全书完成通知。要发布整本，请从第 1 章跑到配置末章，可复用合格稿和未变化的状态。
+- 三路抽取均读取终稿全文。缺失、损坏或输入变化的快照才重抽；出错时检查 `reports/state_pending/`，修复模型配置后从最早的待补抽章续跑。新版本记录在 `reports/state_versions/`。旧版快照可读取，首次核验会补建版本记录。
+- `book_reviewer.repair_relationship_targets_on_failure` 和 `repair_human_warmth_streaks_on_failure` 默认关闭。显式打开并触发返修时，过审新大纲先存入 `reports/pending_revisions/`。正文、审查和派生状态全部合格后再替换原稿，备份在 `reports/revisions/`。替换中断后重启 Coordinator 自动恢复；期间若手动改动原稿，先复核候选，不能强行覆盖。
+- 独立修订脚本 `book_repair.py --from-review` 仅使用当前有效的整书报告；`--no-review` 只写候选，不替换正式稿。
+- 整书终审须全章合格、分段/卷评完整、无严重阻断项，且总评达标并明确“通过发布”。正文、配置、提示词版本或上游报告变化会使相关缓存失效；`--force-book-review` 忽略所有层的缓存。启用的终审与其他审稿角色一样，不能与生成端使用相同模型。启动日志列出实际解析的角色模型。
+
 改完代码必跑语法校验:
 ```bash
 python -m py_compile scripts/pipeline/planner.py scripts/pipeline/outliner.py scripts/pipeline/outline_reviewer.py scripts/pipeline/coordinator.py scripts/pipeline/writer.py scripts/pipeline/reviewer.py scripts/core/novel_config.py scripts/core/workflow_state.py
@@ -141,7 +149,7 @@ python -m py_compile scripts/pipeline/planner.py scripts/pipeline/outliner.py sc
   "polisher":         { "enabled": false, "threshold": 8.0 },
   "writer":           { "use_scored_examples": false },
   "revision":         { "max_changed_ratio": 0.15 },
-  "book_reviewer":    { "enabled": true, "min_score": 8.5, "required_on_finish": true },
+  "book_reviewer":    { "provider": "glm", "model": "glm-4.6", "enabled": true, "min_score": 8.5, "required_on_finish": true },
   "quality": { "review_min_score": 8.5, "min_chapter_words": 5000, "max_chapter_words": 12000 },
   "webhook_url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>"
 }
@@ -157,8 +165,8 @@ python -m py_compile scripts/pipeline/planner.py scripts/pipeline/outliner.py sc
 
 | 机制 | 文件 | 作用 |
 |------|------|------|
-| 伏笔台账 | `reports/foreshadowing_ledger.json` | planted→claimed(大纲标收)→resolved(正文真兑现)→dangling;防「大纲写回收、正文没写」假回收 |
-| 角色状态 | `chapters/character_states/` | 跨章不矛盾(生死/位置/伤势/已知信息) |
+| 伏笔台账 | `reports/foreshadowing_ledger.json` | 按全书长度排期，区分计划、提及、推进和终稿证据。改稿后复核兑现状态 |
+| 角色状态 | `chapters/character_states/` | 累计生死、位置、伤势和个人已知信息；按出场名及别名注入口吻和状态 |
 | 成长弧线 | `chapters/arc_states/` | 主角六阶段,只能推进不倒退 |
 | 关系欠账 | `chapters/relationship_states/` | 记录跨章关系状态,按当前场景相关性使用,不要求每章推进 |
 | 远程记忆 | `reports/outline_memory.json` | 防 outliner 主线漂移 |
@@ -184,7 +192,7 @@ Coordinator 启动时自动拉起三个独立旁路进程(只读,不参与质量
 - Reviewer 仅当报告 `status=completed` 返回0，包括有效低分、`需修改/需重写`；API失败、解析失败、无正文、契约无效（含 `invalid_review_salvaged`）返回非零。批量中任何一章执行失败即非零；进程成功不代表质量放行，高分也不会将修订结论改成通过。
 - 报告 `content_sha256` 绑定实际送审正文快照（UTF-8，保留换行），模型返回后不重新读取正文计算。正文变化或旧报告无摘要必须重审；发布核对最终正文摘要一致。
 - 恢复历史最高分稿后必须强制重审，包括 Polisher失败、评分回退与重试耗尽。只有 completed、通过、章节阈值、报告质量门、本地硬门与摘要一致才允许发布；抢救出的无效报告不得成为发布依据。
-- Reviewer 和终稿共用 AI硬门：低于7分拒绝，7.0且无硬门指纹保持通过语义；指定指纹无论高分仍拒绝，包含 parallel_sentiment、summary_ending、meta_narration 和原有七类指纹。检测异常或分数缺失/非法均拒绝。
+- Reviewer 和终稿共用 AI硬门：低于7分拒绝，7.0且无硬门指纹保持通过语义；明确的拒答、格式污染和其他硬指纹仍会阻断。自然对白、单次排比或“就这样”等普通收尾不因关键词直接退稿。检测异常或分数缺失/非法均拒绝。
 - 写入 final 前检查正文 AI硬门，失败不覆盖已有终稿；落盘后复检失败立即停止，不抽取跨章状态、不推进完成进度、不推送完成通知。Coordinator 生成、质量门或整本终审失败均返回非零。
 - 根目录 `_gen_serial.py` 仅转发 `scripts/maintenance/gen_serial.py`，该脚本通过真实子进程运行 Coordinator；watchdog 每次重启也走此路径并保留失败退出码。watchdog 的 `--once` 表示监督一次完整子进程执行；不会结束后假报成功，也不再按 final 文件数判定质量通过。
 - 旧 `--start/--end/--skip-planner` 转发；start/end为0使用 Coordinator 默认范围，从第1章检查并续跑。`--max-rounds` 映射正文分析轮数（每轮尝试数仍读配置）。`--candidates/--workers` 仅接受1并明确提示；其它值、显式 `--timeout`、非0 `--time-limit` 明确拒绝。超时应配置各 Agent 的 `timeout_seconds`，不能静默变更旧语义。
@@ -201,4 +209,4 @@ python _gen_serial.py --help
 python scripts/maintenance/gen_serial_watchdog.py --help
 ```
 
-CLI固定响应测试包含复制隔离项目的单章冒烟，验证实际子进程、HTTP模型通道、失败退出码与终稿绑定；它不代表真实模型质量验证。真实模型冒烟只能在复制测试项目运行，记录实际 provider/model、退出码、报告状态与终稿结果；缺凭据时明确记录未完成。
+CLI固定响应测试包含复制隔离项目的单章、连续章节和重复续跑冒烟，验证实际子进程、HTTP模型通道、失败退出码与终稿绑定；它不代表真实模型质量验证。真实模型冒烟只能在复制测试项目运行，记录实际 provider/model、退出码、报告状态与终稿结果；缺凭据时明确记录未完成。

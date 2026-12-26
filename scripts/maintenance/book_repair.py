@@ -7,26 +7,28 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 TOOLS_ROOT = Path(__file__).resolve().parents[1]
 if str(TOOLS_ROOT) not in sys.path:
     sys.path.insert(0, str(TOOLS_ROOT))
 
+from core import chapter_revision as revision, chapter_state
 from core.json_repair import fix_inner_quotes, fix_truncated_json
 from core.llm_client import LLMError, call_llm
 from core.novel_config import load_config, resolve_project_dir
-from core.workflow_state import analyze_chapter_text, load_quality_rules
+from core.review_quality import read_manuscript
+from core.workflow_state import analyze_chapter_text, load_quality_rules, scan_one_chapter
+from maintenance.book_reviewer import chapter_paths, current_publication_review
 
 
 LOG_LOCK = threading.Lock()
-PUBLISH_LOCK = threading.Lock()
 
 
 ROOT_REPAIRS: list[dict[str, Any]] = []
@@ -194,7 +196,7 @@ def log(project: Path, message: str) -> None:
 def atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
-    temp.write_text(text, encoding="utf-8")
+    temp.write_text(text, encoding="utf-8", newline="")
     temp.replace(path)
 
 
@@ -248,15 +250,9 @@ def task_map_from_review(project: Path) -> dict[int, list[dict]]:
     只保留确实存在 final 章节的章号；把 review 的 detail/evidence/suggestion
     整理成 build_prompt/repair_one 可消费的 issue 结构。
     """
-    review_path = project / "reports" / "book_review" / "final_book_review.json"
-    if not review_path.exists():
-        return {}
-    try:
-        data = json.loads(review_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        return {}
-    if not isinstance(data, dict):
-        return {}
+    data = current_publication_review(project, load_config(project))
+    if not data:
+        raise ValueError("整本终审缺失、未完成或已过期，请重新终审")
     issues = data.get("issues", [])
     if not isinstance(issues, list):
         return {}
@@ -286,52 +282,6 @@ def task_map_from_review(project: Path) -> dict[int, list[dict]]:
                 continue
             result.setdefault(ch_int, []).append(task)
     return result
-
-
-def clean_text(text: str) -> tuple[str, list[str]]:
-    changes: list[str] = []
-    value = text.replace("```text", "").replace("```markdown", "").replace("```", "")
-    if value != text:
-        changes.append("移除代码围栏")
-    lines = []
-    for raw in value.splitlines():
-        line = raw.rstrip()
-        stripped = line.strip()
-        normalized_meta = stripped.strip("（）()【】[]* _")
-        if re.fullmatch(r"((本章|章节)完[。.]?|未完待续[。.]?|下章预告[:：]?.*|章末钩子[:：]?.*|字数[:：]\s*\d+.*)", normalized_meta):
-            changes.append("移除元文本")
-            continue
-        if re.match(r"^#{1,3}\s+", stripped):
-            line = re.sub(r"^(\s*)#{1,3}\s+", r"\1", line, count=1)
-            changes.append("移除Markdown标题")
-        if "**" in line:
-            line = line.replace("**", "")
-            changes.append("移除Markdown加粗")
-        lines.append(line)
-    while lines:
-        tail = lines[-1].strip()
-        if not tail:
-            lines.pop()
-            continue
-        if tail in {"---", "——"} or re.fullmatch(r"《[^》]{2,80}》", tail):
-            lines.pop()
-            changes.append("移除章末装饰")
-            continue
-        break
-    return "\n".join(lines).strip() + "\n", sorted(set(changes))
-
-
-def normalize_father_names(text: str, chapter: int) -> tuple[str, list[str]]:
-    changes: list[str] = []
-    value = text
-    for alias in ("沈博文", "沈远航", "沈文达"):
-        if alias in value:
-            value = value.replace(alias, "沈博远")
-            changes.append(f"{alias}->沈博远")
-    if chapter != 368 and "沈远山" in value:
-        value = value.replace("沈远山", "沈博远")
-        changes.append("沈远山->沈博远")
-    return value, changes
 
 
 def build_prompt(chapter: int, text: str, issues: list[dict], prev_ending: str, next_opening: str) -> tuple[str, str]:
@@ -432,6 +382,7 @@ def run_reviewer(project: Path, chapter: int, candidate: Path, review_path: Path
         "--chapter", str(chapter),
         "--chapter-file", str(candidate),
         "--review-file", str(review_path),
+        "--force",
     ]
     completed = subprocess.run(
         command,
@@ -455,19 +406,20 @@ def run_reviewer(project: Path, chapter: int, candidate: Path, review_path: Path
         return {"status": "review_parse_error", "error": str(exc)}
 
 
-def repair_one(project: Path, config: dict, chapter: int, issues: list[dict], run_review: bool, backup_dir: Path | None = None) -> dict:
-    final_path = project / "chapters" / "final" / f"chapter_{chapter:04d}.txt"
-    draft_path = project / "chapters" / "draft" / f"chapter_{chapter:04d}.txt"
-    review_path = project / "chapters" / "review" / f"chapter_{chapter:04d}_review.json"
-    work_dir = project / "reports" / "book_repair" / "candidates"
-    candidate_path = work_dir / f"chapter_{chapter:04d}.txt"
-    candidate_review = work_dir / f"chapter_{chapter:04d}_review.json"
-    if not final_path.exists():
+def repair_one(project: Path, config: dict, chapter: int, issues: list[dict], run_review: bool) -> dict:
+    paths = chapter_paths(project, chapter)
+    if not paths["final"].is_file():
         return {"chapter": chapter, "status": "missing_final"}
-
-    original = final_path.read_text(encoding="utf-8", errors="ignore")
+    expected = revision.fingerprint(project, chapter)
+    if revision.pending_path(project, chapter).exists() or chapter_state.first_pending(project, chapter):
+        return {"chapter": chapter, "status": "pending_revision_or_state"}
+    original = read_manuscript(paths["final"])
     data = call_patch_model(project, config, chapter, original, issues)
-    operations = data.get("operations", []) if isinstance(data.get("operations"), list) else []
+    if data.get("chapter") != chapter or not isinstance(data.get("operations"), list):
+        return {"chapter": chapter, "status": "invalid_patch"}
+    operations = data["operations"]
+    if not operations:
+        return {"chapter": chapter, "status": "no_change"}
     candidate, applied, rejected = apply_operations(original, operations)
     if not applied:
         return {
@@ -489,139 +441,94 @@ def repair_one(project: Path, config: dict, chapter: int, issues: list[dict], ru
             "applied": applied,
         }
 
+    candidate_path = project / "reports/book_repair/candidates" / paths["final"].name
     atomic_write(candidate_path, candidate)
-    review = run_reviewer(project, chapter, candidate_path, candidate_review) if run_review else {
-        "status": "skipped",
-        "overall_score": 10,
-        "verdict": "通过",
-    }
-    score = review.get("overall_score")
-    try:
-        score_value = float(score)
-    except (TypeError, ValueError):
-        score_value = 0.0
-    min_score = float(config.get("reviewer", {}).get("min_score", 8.5))
-    accepted = (
-        review.get("status") in {"completed", "skipped"}
-        and score_value >= min_score
-        and review.get("verdict") not in {"需修改", "需重写"}
-    )
-    if not accepted:
-        return {
-            "chapter": chapter,
-            "status": "review_rejected",
-            "score": score,
-            "verdict": review.get("verdict"),
-            "applied": applied,
-        }
+    if not run_review:
+        return {"chapter": chapter, "status": "candidate_only", "applied": applied}
 
-    with PUBLISH_LOCK:
-        # 发布前对本章原始 final 做按运行可回滚备份（外科补丁可能压低整本分，需可逆）
-        if backup_dir is not None:
-            bdir = backup_dir / "final"
-            bdir.mkdir(parents=True, exist_ok=True)
-            bkp = bdir / final_path.name
-            if final_path.exists() and not bkp.exists():
-                shutil.copy2(final_path, bkp)
-        atomic_write(final_path, candidate)
-        atomic_write(draft_path, candidate)
-        if run_review:
-            atomic_json(review_path, review)
+    with TemporaryDirectory(prefix="book-repair-", dir=project / "reports") as tmp:
+        stage = Path(tmp)
+        revision.prepare(project, stage, chapter, None)
+        staged = chapter_paths(stage, chapter)
+        atomic_write(staged["draft"], candidate)
+        staged["review"].unlink(missing_ok=True)
+        review = run_reviewer(stage, chapter, staged["draft"], staged["review"])
+        if not isinstance(review, dict) or review.get("status") != "completed":
+            return {"chapter": chapter, "status": "review_rejected"}
+        atomic_write(staged["final"], candidate)
+        status = scan_one_chapter(stage, chapter, config=config)
+        if not status.final_ok or not status.outline_review_ok:
+            return {"chapter": chapter, "status": "review_rejected", "reason": status.failed_reason}
+        if not chapter_state.sync_chapter(stage, config, chapter, lambda message: log(project, message)):
+            return {"chapter": chapter, "status": "sync_failed"}
+        if load_config(project) != config or chapter_state.first_pending(project, chapter):
+            return {"chapter": chapter, "status": "inputs_changed"}
+        revision.publish(project, stage, chapter, expected)
     return {
         "chapter": chapter,
         "status": "published",
-        "score": score_value,
+        "score": status.review_score,
         "summary": data.get("summary", ""),
         "applied": applied,
         "rejected": rejected,
     }
 
 
-def deterministic_pass(project: Path, total: int, backup_dir: Path) -> list[dict]:
-    results = []
-    for chapter in range(1, total + 1):
-        final_path = project / "chapters" / "final" / f"chapter_{chapter:04d}.txt"
-        draft_path = project / "chapters" / "draft" / f"chapter_{chapter:04d}.txt"
-        if not final_path.exists():
-            continue
-        original = final_path.read_text(encoding="utf-8", errors="ignore")
-        cleaned, changes = clean_text(original)
-        cleaned, name_changes = normalize_father_names(cleaned, chapter)
-        changes.extend(name_changes)
-        if cleaned == original:
-            continue
-        backup = backup_dir / "final" / final_path.name
-        backup.parent.mkdir(parents=True, exist_ok=True)
-        if not backup.exists():
-            shutil.copy2(final_path, backup)
-        atomic_write(final_path, cleaned)
-        atomic_write(draft_path, cleaned)
-        results.append({"chapter": chapter, "changes": sorted(set(changes))})
-    return results
-
-
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description="按整本终审问题执行可回滚的小说修订")
     parser.add_argument("--project", "-p", default=os.getenv("NOVEL_PROJECT_DIR", ""))
     parser.add_argument("--workers", type=int, default=3)
-    parser.add_argument("--no-review", action="store_true")
+    parser.add_argument("--no-review", action="store_true", help="仅生成候选，不修改正式稿")
     parser.add_argument("--only-plan", action="store_true")
     parser.add_argument("--from-review", action="store_true",
                         help="从 final_book_review.json 动态读取 issues（通用入口，适用于任意项目，不依赖硬编码根因）")
     parser.add_argument("--root-ids", default="", help="仅执行逗号分隔的根因ID")
     parser.add_argument("--run-name", default="primary", help="本轮结果文件后缀")
     args = parser.parse_args()
+    if not re.fullmatch(r"[\w.-]+", args.run_name):
+        parser.error("--run-name 只能包含字母、数字、下划线、点和短横线")
 
     project = resolve_project_dir(args.project)
+    if not args.no_review and not args.only_plan:
+        revision.recover(project)
     config = load_config(project)
-    total = int(config.get("total_chapters", 0))
     reports = project / "reports" / "book_repair"
     reports.mkdir(parents=True, exist_ok=True)
-    backup_dir = project / "backups" / f"book_repair_{args.run_name}_{time.strftime('%Y%m%d_%H%M%S')}"
     selected_ids = {item.strip() for item in args.root_ids.split(",") if item.strip()}
     if args.from_review:
-        tasks = task_map_from_review(project)
+        try:
+            tasks = task_map_from_review(project)
+        except ValueError as exc:
+            log(project, str(exc))
+            return 1
         if not tasks:
-            log(project, "未从 final_book_review.json 读取到任何待修订章节（issues 为空或文件缺失）")
+            log(project, "本次终审没有需要补丁的章节")
     else:
         tasks = task_map(selected_ids or None)
     suffix = "" if args.run_name == "primary" else f"_{args.run_name}"
     plan = {
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "strategy": "确定性清理+根因锚点局部补丁+单章8.5质量门+整本复审",
+        "strategy": "生成局部补丁候选；通过单章审核及状态同步后串行发布，发布后需重新整本终审",
         "source": "book_review_issues" if args.from_review else "root_repairs",
         "canonical_rules": ROOT_REPAIRS,
         "target_chapters": sorted(tasks),
         "target_count": len(tasks),
-        "backup_dir": str(backup_dir),
+        "backup_dir": str(project / "reports/revisions"),
     }
     atomic_json(reports / f"repair_plan{suffix}.json", plan)
     log(project, f"修订方案已生成，目标章节 {len(tasks)} 章")
-    if args.only_plan:
-        return
+    if args.only_plan or not tasks:
+        return 0
 
-    deterministic = deterministic_pass(project, total, backup_dir)
-    atomic_json(reports / f"deterministic_changes{suffix}.json", deterministic)
-    log(project, f"确定性清理完成，修改 {len(deterministic)} 章")
-
+    # 同一轮内正式稿按章号顺序提交；前一章产生的台账和依赖状态必须先落盘。
+    # 旧结果不代表当前稿或候选已通过验收，不能按章号复用。
     results_path = reports / f"repair_results{suffix}.json"
     results: list[dict] = []
-    if results_path.exists():
-        try:
-            loaded = json.loads(results_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, list):
-                results = [item for item in loaded if isinstance(item, dict) and isinstance(item.get("chapter"), int)]
-        except Exception as exc:
-            results = []
-    completed_chapters = {item["chapter"] for item in results}
-    if completed_chapters:
-        log(project, f"断点续跑，跳过已处理 {len(completed_chapters)} 章")
-    workers = max(1, args.workers)
+    workers = max(1, args.workers) if args.no_review else 1
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {
-            executor.submit(repair_one, project, config, chapter, issues, not args.no_review, backup_dir): chapter
+            executor.submit(repair_one, project, config, chapter, issues, not args.no_review): chapter
             for chapter, issues in sorted(tasks.items())
-            if chapter not in completed_chapters
         }
         for future in as_completed(futures):
             chapter = futures[future]
@@ -633,11 +540,12 @@ def main() -> None:
             log(project, f"第{chapter}章: {result.get('status')} score={result.get('score', '-')}")
             atomic_json(results_path, sorted(results, key=lambda item: item["chapter"]))
 
+    success = "candidate_only" if args.no_review else "published"
+    completed = all(item["status"] in {success, "no_change"} for item in results)
     summary = {
-        "status": "completed",
+        "status": "completed" if completed else "incomplete",
         "completed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "target_count": len(tasks),
-        "deterministic_changed": len(deterministic),
         "status_counts": {},
         "results": sorted(results, key=lambda item: item["chapter"]),
     }
@@ -646,7 +554,8 @@ def main() -> None:
         summary["status_counts"][status] = summary["status_counts"].get(status, 0) + 1
     atomic_json(reports / f"repair_manifest{suffix}.json", summary)
     log(project, f"修订执行完成: {summary['status_counts']}")
+    return 0 if completed else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -53,7 +53,7 @@ def main() -> int:
         report = outline_gate.load_outline_failure_report(runtime, chapter)
         repaired = False
         for _ in range(max(0, args.passes)):
-            overlap_chapter = outline_gate.repair_later_overlap(runtime, chapter, report)
+            overlap_chapter = outline_gate.repair_later_overlap(runtime, chapter, report, end)
             if overlap_chapter is None:
                 break
             if outline_gate.process_outline_gate(runtime, chapter, push_on_failure=False):

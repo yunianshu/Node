@@ -282,7 +282,8 @@ def test_coordinator_main_failure_exit_codes(project, monkeypatch, stage):
     monkeypatch.setattr(coordinator, 'run_story_flow_audit_report', lambda *a: None)
     complete = Mock()
     monkeypatch.setattr(coordinator, '_push_task_complete', complete)
-    monkeypatch.setattr(sys, 'argv', ['coordinator', '--project', str(root), '--start', '4', '--end', '4'])
+    # Media and publication failures must be exercised by a full run; a slice skips those stages.
+    monkeypatch.setattr(sys, 'argv', ['coordinator', '--project', str(root)])
     assert coordinator.main() == 1
     complete.assert_not_called()
 

@@ -23,15 +23,7 @@ from core.json_repair import strip_json_markdown as _strip_json_markdown
 from core.novel_config import build_origin_fact_directive, load_config, load_origin_materials, resolve_project_dir
 from core.outline_constraints import format_outline_constraints
 from core.outline_memory import build_outline_memory, format_outline_memory
-from core.foreshadowing_ledger import (
-    dangling_threads as ledger_dangling,
-    load_ledger,
-    parse_foreshadowing_field,
-    register_thread,
-    resolve_thread,
-    claim_thread,
-    save_ledger,
-)
+from core.foreshadowing_ledger import dangling_threads, parse_foreshadowing_field, rebuild_from_outlines
 from core.outline_quality_gate import clean_char_name
 from core.workflow_state import list_outline_chapters, write_outline_chapters, outline_dir
 from core.edit_diff import EditApplyError, apply_json_field_edit
@@ -77,60 +69,24 @@ def call_llm(system_prompt: str, user_prompt: str, max_tokens: int = 8192, tempe
         return ""
 
 
-def _ledger_resolve_directive(batch_start: int) -> str:
-    """生成第 batch_start 章应回收的伏笔清单（注入 prompt）。无则返回空串。"""
-    if not NOVELS_DIR:
-        return ""
-    try:
-        ledger = load_ledger(NOVELS_DIR)
-        due = ledger_dangling(ledger, as_of_chapter=batch_start)
-    except Exception as exc:
-        return ""
-    if not due:
-        return ""
-    lines = ["## 【本章必须回收的伏笔】（强制要求，未回收视为不合格）"]
-    for t in due[:8]:
-        lines.append(
-            f"- {t.get('id')}（第{t.get('planted_at')}章埋下，类别{t.get('category')}，"
-            f"优先级{t.get('priority')}）：{t.get('setup', '')}"
-        )
-    lines.append("本章 foreshadowing 字段必须用 [收]FXXX 回收说明 格式回收至少一条。"
-                 "埋设新伏笔用 [埋]描述（FXXX）格式。")
+def _ledger_resolve_directive(batch_start: int, chapters: list[dict] | None = None) -> str:
+    """前瞻时只提醒可规划的线索，不能用作已发生的正文事实。"""
+    ledger = rebuild_from_outlines(NOVELS_DIR, total_chapters=int(CONFIG["total_chapters"]), chapters=chapters)
+    due = [
+        t for t in dangling_threads(ledger, as_of_chapter=batch_start)
+        if t["planted_at"] < batch_start and
+        (not t.get("claimed_at") or t["claimed_at"] == batch_start or t.get("unresolved_in_text"))
+    ]
+    lines = ["foreshadowing 用字符串数组，无变化时填 []。每条只写一项：[埋]线索（F001）、"
+             "[提]F001 再次出现、[进]F001 新发现、[收]F001 明确答案。新线索用未占用的编号，"
+             "提及和推进不等于回收；[收] 写短而具体、可在正文定位的事实，不写评价。"]
+    next_id = max((int(t["id"][1:]) for t in ledger["threads"]), default=0) + 1
+    lines.append(f"新增编号从 F{next_id:03d} 起，不复用既有编号。")
+    if due:
+        lines.append("到期线索供规划参考；只按当前剧情承接，不强行揭晓：")
+        for t in due[:8]:
+            lines.append(f"- {t['id']}（第{t['planted_at']}章）：{t['setup']}")
     return "\n".join(lines)
-
-
-def _update_ledger_from_new_chapters(chapters: list) -> None:
-    """写大纲后解析新章节 foreshadowing 字段，增量更新伏笔台账。"""
-    if not NOVELS_DIR or not chapters:
-        return
-    try:
-        ledger = load_ledger(NOVELS_DIR)
-    except Exception as exc:
-        return
-    tc = int(CONFIG.get("total_chapters", 0)) if CONFIG else 0
-    if tc:
-        ledger["total_chapters"] = tc
-    changed = False
-    for ch in chapters:
-        num = int(ch.get("chapter_number", 0) or 0) if isinstance(ch, dict) else 0
-        if num <= 0:
-            continue
-        parsed = parse_foreshadowing_field(ch.get("foreshadowing", ""))
-        for tid, setup in parsed["planted"]:
-            if tid and any(t.get("id") == tid for t in ledger["threads"]):
-                continue
-            register_thread(ledger, planted_at=num, setup=setup or f"第{num}章伏笔",
-                            total_chapters=tc, thread_id=tid or None)
-            changed = True
-        for tid, note in parsed["resolved"]:
-            # 大纲层只标 claimed（声称回收）；正文 writer 兑现后才升 resolved。
-            # 这样终审能区分"大纲写了回收但正文没写"的假回收。
-            if tid and claim_thread(ledger, tid, claimed_at=num, resolution=note):
-                changed = True
-            elif tid and resolve_thread(ledger, tid, resolved_at=num, resolution=note):
-                changed = True
-    if changed:
-        save_ledger(NOVELS_DIR, ledger)
 
 
 def _load_json(path: Path) -> dict:
@@ -1111,7 +1067,17 @@ def _validate_chapter_outline(chapter: dict, expected_number: int | None = None)
     elif _has_placeholder(key_events):
         issues.append("key_events包含占位文本")
 
-    for field in ("title", "location", "mood", "foreshadowing", "power_progression", "chapter_hook", "emotional_arc"):
+    foreshadowing = chapter.get("foreshadowing")
+    if isinstance(foreshadowing, str):
+        foreshadowing = [foreshadowing]
+    if not isinstance(foreshadowing, list) or any(
+        not isinstance(item, str) or _has_placeholder(item) for item in foreshadowing
+    ):
+        issues.append("foreshadowing 应为非占位的线索数组，无变化时填 []")
+    elif not any(parse_foreshadowing_field(foreshadowing).values()):
+        chapter["foreshadowing"] = []
+
+    for field in ("title", "location", "mood", "power_progression", "chapter_hook", "emotional_arc"):
         value = str(chapter.get(field, "")).strip()
         if len(value) < 2:
             issues.append(f"{field}不能为空")
@@ -1131,7 +1097,7 @@ def _validate_chapter_outline(chapter: dict, expected_number: int | None = None)
         value = str(chapter.get(field, "")).strip()
         if len(value) < 15:
             issues.append(
-                f"{field}不少于15字（chapter_goal 写清主角想要什么+失败后果；"
+                f"{field}不少于15字（chapter_goal 写清当前目标，不强求赌注；"
                 f"payoff_design 写清{payoff_profile['chain']}）"
             )
         if _has_placeholder(value):
@@ -1153,8 +1119,8 @@ def _validate_chapter_outline(chapter: dict, expected_number: int | None = None)
     elif _has_placeholder(content_layers):
         issues.append("content_layers包含占位文本")
 
-    # 推荐字段：仅校验非空（对抗/时间/主线）
-    for field in ("main_antagonist", "time_progression", "main_arc_link"):
+    # 安静的过渡场景可以没有对手。
+    for field in ("time_progression", "main_arc_link"):
         value = str(chapter.get(field, "")).strip()
         if len(value) < 2:
             issues.append(f"{field}不能为空")
@@ -1707,7 +1673,7 @@ def _build_rescue_prompt(
 - 字段必须完整：chapter_number/title/summary/characters_involved/location/mood/key_events/foreshadowing/power_progression/word_count_target/chapter_hook/emotional_arc/tension_points/story_beat/chapter_goal/payoff_design/human_anchor/content_layers/main_antagonist/time_progression/main_arc_link。
 - story_beat 必须取枚举值：opening_image/theme_stated/setup/catalyst/debate/break_into_two/b_story/fun_and_games/midpoint/bad_guys_close_in/all_is_lost/dark_night/break_into_three/finale/final_image/rising_action/transition。
 - summary 控制在150-220字，key_events 按需列出至少一条，每条不超过140字。
-- chapter_goal 写清主角想要什么+失败后果；payoff_design 写清本章的阅读收获，允许认识变化或后果消化。
+- chapter_goal 写清当前目标，不强求赌注；payoff_design 写清本章的阅读收获，允许认识变化或后果消化。
 - 不允许尾随逗号，不允许注释，不允许省略号，不允许占位文本。
 
 JSON结构：
@@ -1716,23 +1682,23 @@ JSON结构：
     {{
       "chapter_number": {batch_start},
       "title": "具体章节名",
-      "summary": "150-220字具体剧情摘要，必须顺接前章并给下一章留下接口",
+      "summary": "150-220字，概述具体经过及结束时的处境，允许自然收束",
       "characters_involved": ["{sample_name}"],
       "location": "具体地点",
       "mood": "具体情绪基调",
-      "key_events": ["事件1", "事件2", "事件3", "事件4", "事件5"],
-      "foreshadowing": "具体伏笔",
+      "key_events": ["一项或多项具体发生的事件"],
+      "foreshadowing": [],
       "power_progression": "具体能力、资源、关系或情报进展",
       "word_count_target": 5000,
       "chapter_hook": "本章结束状态及后续承接，可以安静收束",
       "emotional_arc": "符合本章的情绪变化或平稳状态",
       "tension_points": [],
       "story_beat": "从枚举值选取，须呼应本章结构位置（如 catalyst/midpoint/all_is_lost/finale）",
-      "chapter_goal": "主角本章具体想要什么+失败的后果（赌注），15字以上",
+      "chapter_goal": "本章人物正在做什么、想要什么；允许安静过渡",
       "payoff_design": "本章读者获得的认识、体验或进展，不强制反转和兑现链",
       "human_anchor": "本章实际涉及的人物处境；没有适用内容时留空",
       "content_layers": ["本章实际承担的叙事内容"],
-      "main_antagonist": "本章主要对抗力量（人或势力或困境）",
+      "main_antagonist": "实际阻碍，无对抗可留空",
       "time_progression": "本章相对前章的时间推进（如次日清晨/三天后/同一夜）",
       "main_arc_link": "本章如何推进全书主线（如揭示主线新线索/达成阶段目标）",
       "scenes": [
@@ -1881,6 +1847,7 @@ def generate_outline_range(
                         for edit in direct_edits:
                             apply_json_field_edit(chapter_data, edit)
                         issues = _validate_chapter_outline(chapter_data, expected_number=chapter)
+                        issues.extend(_volume_alignment_violations([chapter_data], chapter, chapter))
                         if not issues:
                             if candidate_file:
                                 duplicate = _find_duplicate_candidate(candidate_file, chapter_data)
@@ -1921,6 +1888,7 @@ def generate_outline_range(
                                     safe_data,
                                     expected_number=chapter,
                                 )
+                                safe_issues.extend(_volume_alignment_violations([safe_data], chapter, chapter))
                                 duplicate = (
                                     _find_duplicate_candidate(candidate_file, safe_data)
                                     if candidate_file and not safe_issues
@@ -2005,6 +1973,7 @@ def generate_outline_range(
             prompt_premise = NOVEL_PREMISE[:1800]
             prompt_origin = ORIGIN_MATERIALS[:800] if ORIGIN_MATERIALS else "（无）"
 
+        ledger_resolve_directive = _ledger_resolve_directive(batch_start, outline["chapters"])
         if rescue_mode:
             print(f"[Outliner] 第 {batch_start}-{batch_end} 章启用卡章救援模式")
             prompt = _build_rescue_prompt(
@@ -2016,9 +1985,8 @@ def generate_outline_range(
                 review_feedback_data,
                 long_memory,
                 ledger_constraints,
-            )
+            ) + "\n" + ledger_resolve_directive
         else:
-            ledger_resolve_directive = _ledger_resolve_directive(batch_start)
             book_repair = any(
                 isinstance(value, dict) and value.get("gate") == "outline_book_review"
                 for value in review_feedback_data.values()
@@ -2069,23 +2037,23 @@ story_beat 必须取枚举值之一：opening_image/theme_stated/setup/catalyst/
     {{
       "chapter_number": {batch_start},
       "title": "章节标题",
-      "summary": "150-220字具体摘要：写清起因、冲突、转折、结果和本章结尾钩子",
+      "summary": "150-220字，概述实际发生的事和结束时的处境，不强设冲突、转折或悬念",
       "characters_involved": ["角色名1", "角色名2"],
       "location": "场景地点",
       "mood": "情感基调",
       "key_events": ["按发生顺序列出实际需要的核心事件，至少一条，每条不超过140字"],
-      "foreshadowing": "本章埋下或回收的具体伏笔",
+      "foreshadowing": [],
       "power_progression": "本章主角能力、资源、关系或事业进展",
       "word_count_target": 5000,
       "chapter_hook": "本章结束状态及后续承接，可以安静收束",
       "emotional_arc": "符合本章的情绪变化或平稳状态",
       "tension_points": [],
       "story_beat": "枚举值，须呼应本章在全卷结构中的位置（如卷首catalyst、卷中midpoint、卷末finale）",
-      "chapter_goal": "主角本章具体想要什么+失败的后果（赌注），15字以上",
+      "chapter_goal": "本章人物正在做什么、想要什么；允许安静过渡",
       "payoff_design": "本章读者获得的认识、体验或进展，不强制反转和兑现链",
       "human_anchor": "本章实际涉及的人物处境；没有适用内容时留空",
       "content_layers": ["本章实际承担的叙事内容"],
-      "main_antagonist": "本章主要对抗力量（具体人或势力或困境）",
+      "main_antagonist": "实际阻碍，无对抗可留空",
       "time_progression": "本章相对前章的时间推进（如次日清晨/三天后/同一夜）",
       "main_arc_link": "本章如何推进全书主线（如揭示主线新线索/达成阶段目标）",
       "scenes": [
@@ -2155,6 +2123,9 @@ story_beat 必须取枚举值之一：opening_image/theme_stated/setup/catalyst/
                         raise ValueError("所有 JSON 解析策略均失败")
                     new_chapters = batch_outline.get("chapters", [])
                     _validate_outline_batch(new_chapters, batch_start, batch_end)
+                    align_issues = _volume_alignment_violations(new_chapters, batch_start, batch_end)
+                    if align_issues:
+                        raise ValueError("卷纲衔接：" + "; ".join(align_issues[:3]))
                     if candidate_file:
                         duplicate = _find_duplicate_candidate(candidate_file, new_chapters[0])
                         if duplicate:
@@ -2177,22 +2148,6 @@ story_beat 必须取枚举值之一：opening_image/theme_stated/setup/catalyst/
                             {"chapters": new_chapters},
                             skip_existing=skip_existing,
                         )
-                        try:
-                            _update_ledger_from_new_chapters(new_chapters)
-                        except Exception as _le:
-                            print(f"[Outliner] 台账更新失败（不影响大纲）: {_le}")
-                        # 卷纲衔接校验：转折点章节的 story_beat 须为转折类
-                        align_issues = _volume_alignment_violations(new_chapters, batch_start, batch_end)
-                        if align_issues:
-                            detail = "; ".join(align_issues[:3])
-                            print(f"[Outliner] ⚠️ 卷纲衔接校验失败：{detail}")
-                            for ch in new_chapters:
-                                num = int(ch.get("chapter_number", 0) or 0)
-                                if num:
-                                    f = outline_dir(NOVELS_DIR) / f"chapter_{num:04d}.json"
-                                    if f.exists():
-                                        f.unlink()
-                            raise ValueError(f"卷纲衔接：转折点章节 story_beat 与卷纲冲突。{detail}")
                         # G-节奏守卫：写入后检测是否产生连续注水段（>4章同注水beat）。
                         # 单章生成时 chapter 模式下跨章上下文不足，跳过；仅批次/连续生成时检查。
                         if chapter is None and len(new_chapters) > 1:

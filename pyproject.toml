@@ -5,6 +5,6 @@ description = "小说自动生成流水线"
 requires-python = ">=3.12"
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "scripts/tests"]
 python_files = ["test_*.py"]
 pythonpath = ["scripts"]

@@ -15,7 +15,7 @@ TOOLS_ROOT = Path(__file__).resolve().parent.parent
 if str(TOOLS_ROOT) not in sys.path:
     sys.path.insert(0, str(TOOLS_ROOT))
 
-from core.json_repair import fix_inner_quotes, fix_truncated_json
+from core.json_repair import fix_inner_quotes
 from core.llm_client import LLMError, call_llm
 from core.workflow_state import atomic_write_json
 
@@ -47,7 +47,7 @@ def latest_relationships_before(project: Path, chapter: int) -> dict:
     """返回第 chapter 章之前最近的关系欠账快照。"""
     for ch in range(chapter - 1, 0, -1):
         data = load_relationships(project, ch)
-        if data.get("relationships"):
+        if data.get("chapter") == ch and isinstance(data.get("relationships"), list):
             return data
     return empty_relationships()
 
@@ -167,8 +167,8 @@ def _relationship_key(item: dict) -> str:
 
 
 def _is_resolved(item: dict) -> bool:
-    if item.get("resolved") is True:
-        return True
+    if isinstance(item.get("resolved"), bool):
+        return item["resolved"]
     text = "；".join(str(item.get(field, "")) for field in ("change", "next_pressure", "note"))
     return any(word in text for word in ("已解决", "已释怀", "误会解除", "还清", "和解"))
 
@@ -266,7 +266,7 @@ def extract_relationship_states(
 ]}}
 
 第{chapter}章正文：
-{text[:6000]}"""
+{text}"""
     cfg = config.get("relationship_state", {})
     try:
         raw = call_llm(
@@ -286,9 +286,9 @@ def extract_relationship_states(
         return {"chapter": chapter, "relationships": [], "error": str(exc)}
 
     parsed = _parse_json(raw)
-    rels = parsed.get("relationships", []) if isinstance(parsed, dict) else []
-    if not isinstance(rels, list):
-        rels = []
+    rels = parsed.get("relationships")
+    if not isinstance(rels, list) or any(not isinstance(r, dict) or not _relationship_key(r) for r in rels):
+        return {"chapter": chapter, "error": "缺少有效的 relationships"}
     merged = merge_relationships(prev, rels, chapter, limit=12)
     result = {"chapter": chapter, "relationships": merged}
     relationship_dir(project).mkdir(parents=True, exist_ok=True)
@@ -302,7 +302,7 @@ def _parse_json(raw: str) -> dict:
         text = text.split("```json", 1)[1].split("```", 1)[0].strip()
     elif "```" in text:
         text = text.split("```", 1)[1].split("```", 1)[0].strip()
-    for cand in (text, fix_inner_quotes(text), fix_truncated_json(text)):
+    for cand in (text, fix_inner_quotes(text)):
         try:
             data = json.loads(cand)
             if isinstance(data, dict):

@@ -18,12 +18,11 @@ if str(TOOLS_ROOT) not in sys.path:
 from core.novel_config import load_config, resolve_project_dir
 from core.review_quality import review_quality_settings
 from core.workflow_state import (
-    load_outline_review_status,
     scan_one_chapter,
     outline_review_path,
 )
 from pipeline import coordinator
-from pipeline import draft_gate
+from core.chapter_revision import load_pending
 
 
 _LOG_LOCK = threading.Lock()
@@ -40,17 +39,12 @@ def log(project: Path, message: str) -> None:
 
 
 def outline_approved(project: Path, chapter: int, min_score: float) -> tuple[bool, float | None]:
-    config = load_config(project)
-    gate_cfg = config.get("outline_quality_gate", {})
-    require_quality_gate = bool(
-        isinstance(gate_cfg, dict) and gate_cfg.get("enabled", False)
-    )
-    _, _, score, ok = load_outline_review_status(
-        outline_review_path(project, chapter),
-        min_score,
-        require_quality_gate=require_quality_gate,
-    )
-    return ok, score
+    pending = load_pending(project, chapter)
+    if pending:
+        return True, pending["review"].get("overall_score")
+    status = scan_one_chapter(project, chapter)
+    score = status.outline_review_score
+    return status.outline_review_ok and score is not None and score >= min_score, score
 
 
 def outline_review_detail(project: Path, chapter: int, min_score: float) -> str:
@@ -82,11 +76,10 @@ def highest_contiguous_final(project: Path, start: int, end: int) -> int:
 
 
 def process_chapter_with_shared_gate(project: Path, chapter: int) -> tuple[bool, str]:
-    if final_ready(project, chapter):
-        return True, "final_ok"
-    ok = draft_gate.process_draft_gate(coordinator.runtime_context(), chapter)
-    if not ok:
-        return False, "shared_draft_gate_failed"
+    if coordinator.NOVELS_DIR != project.resolve():
+        coordinator.init_project(project)
+    if not coordinator.complete_chapter(chapter):
+        return False, "chapter_or_state_failed"
     if not final_ready(project, chapter):
         return False, "final_quality_failed"
     return True, "shared_draft_gate"
@@ -149,10 +142,6 @@ def main() -> int:
         while next_chapter <= end or in_flight:
             scheduled = False
             while next_chapter <= end and len(in_flight) < workers:
-                final_frontier = highest_contiguous_final(project, args.start, end)
-                if next_chapter > final_frontier + continuity_window:
-                    break
-
                 outline_ok, outline_score = outline_approved(project, next_chapter, outline_min_score)
                 if not outline_ok:
                     detail = outline_review_detail(project, next_chapter, outline_min_score)
@@ -177,8 +166,7 @@ def main() -> int:
                     ok, detail = future.result()
                 except Exception as exc:
                     log(project, f"第{chapter}章初稿 worker 异常: {exc}")
-                    next_chapter = min(next_chapter, chapter)
-                    continue
+                    return 1
                 if not ok:
                     log(project, f"第{chapter}章初稿处理失败({detail})，停止 draft lane")
                     return 1

@@ -11,7 +11,7 @@ import threading
 
 import pytest
 
-from tests.test_narrative_revision import manuscript, report, dump
+from tests.test_narrative_revision import manuscript, report, dump, project
 from core.novel_config import ensure_project_structure
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -124,13 +124,19 @@ def test_copied_project_single_chapter_cli_smoke(tmp_path):
     dump(source / 'chapters/outline_review/chapter_0004_review.json',
          {'chapter_number': 4, 'status': 'completed', 'overall_score': 9.5, 'verdict': '通过',
           'scores': {}, 'summary': '通过', 'design_gate_passed': True})
+    dump(source / 'chapters/outline/chapter_0005.json', {'chapter_number': 5, 'title': '动身', 'characters_involved': ['林川']})
+    dump(source / 'chapters/outline_review/chapter_0005_review.json',
+         {'chapter_number': 5, 'status': 'completed', 'overall_score': 9.5, 'verdict': '通过',
+          'scores': {}, 'summary': '通过', 'design_gate_passed': True})
+
     def response(body):
+        chapter = 5 if "第5章" in body["messages"][-1]["content"] else 4
         if body['model'] == 'fixture-writer':
-            return manuscript()
-        # 跨章状态抽取也使用独立配置，这里只给空状态响应。
+            return manuscript() if chapter == 4 else manuscript().replace("林川留在原处", "林川走出院子").replace("约定的时间尚未过去", "黑豆和水壶还在车上")
         if body['model'] != 'fixture-review':
-            return '{}'
-        return json.dumps(report(), ensure_ascii=False)
+            return json.dumps({"characters": {"林川": {"location": "院子"}},
+                               "current_stage": "origin", "relationships": []})
+        return json.dumps(dict(report(), chapter_number=chapter), ensure_ascii=False)
     with model_server(response) as (url, calls):
         config = make_config(url)
         for section in ['character_state', 'arc_state', 'relationship_state']:
@@ -148,3 +154,57 @@ def test_copied_project_single_chapter_cli_smoke(tmp_path):
         assert review['content_sha256'] == hashlib.sha256((target / 'chapters/final/chapter_0004.txt').read_bytes()).hexdigest()
         assert not (source / 'chapters/final/chapter_0004.txt').exists()
         assert {'fixture-writer', 'fixture-review'} <= {call['model'] for call in calls}
+        assert len(calls) == 5
+        # 本次包含旧的第4章和新写的第5章；再跑一次，不应有任何额外的模型请求。
+        for _ in range(2):
+            result = cli('scripts/pipeline/coordinator.py', '--project', target, '--start', 4, '--end', 5,
+                         '--outline-lookahead', 2, '--skip-planner')
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert len(calls) == 10
+        writers = [call["messages"][-1]["content"] for call in calls if call["model"] == "fixture-writer"]
+        assert len(writers) == 2 and "位置:院子" in writers[-1] and "他仍在等。" in writers[-1]
+        assert (target / "reports/book_review_0004_0005/summary_report.json").is_file()
+        assert not (target / "reports/progress.json").exists()
+        assert not (target / "reports/book_review/final_book_review.json").exists()
+
+def test_cli_replaces_existing_chapter_only_after_approved_outline_and_text(project):
+    from pipeline import outliner
+    root, outline = project
+    dump(root / "volume_outline.json", {"volumes": outliner._fallback_volume_plan(5, 5, {})})
+    final = root / "chapters/final/chapter_0004.txt"
+    final.write_bytes(b"OLD FINAL\r\n")
+    dump(root / "chapters/outline_review/chapter_0004_review.json",
+         {"status": "completed", "overall_score": 7, "verdict": "需修改", "chapter_number": 4})
+    new = dict(outline, title="夜色未尽", foreshadowing=[])
+    seen = []
+
+    def response(body):
+        seen.append(final.read_bytes())
+        match body["model"]:
+            case "fixture-outliner":
+                return json.dumps({"chapters": [new]}, ensure_ascii=False)
+            case "fixture-outline-reviewer":
+                return json.dumps(dict(report(9.6), design_gates={
+                    "core_desire": {"passed": True, "evidence": "林川在等约好的人"},
+                    "scene_design": {"passed": True, "evidence": "等候有明确地点和目标"},
+                }), ensure_ascii=False)
+            case "fixture-writer":
+                return manuscript()
+            case "fixture-review":
+                return json.dumps(report(9.5))
+            case _:
+                return json.dumps({"characters": {"林川": {"location": "院里"}},
+                                   "current_stage": "origin", "relationships": []})
+
+    with model_server(response) as (url, calls):
+        config = make_config(url)
+        for section in ("outliner", "outline_reviewer", "character_state", "arc_state", "relationship_state"):
+            config[section] = dict(config["reviewer"], model="fixture-" + section.replace("_", "-"))
+        dump(root / "config.json", config)
+        result = cli("scripts/pipeline/coordinator.py", "--project", root, "--start", 4, "--end", 4, "--skip-planner")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert len(calls) == 7 and all(v == b"OLD FINAL\r\n" for v in seen)
+    assert final.read_bytes() == manuscript().encode()
+    assert json.loads((root / "chapters/outline/chapter_0004.json").read_text())["title"] == "夜色未尽"
+    assert not (root / "reports/pending_revisions/chapter_0004.json").exists()
+    assert (root / "reports/state_versions/chapter_0004.json").exists()

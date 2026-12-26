@@ -50,6 +50,8 @@ def _bounded_float(value: Any, default: float, minimum: float, maximum: float) -
         parsed = float(value)
     except (TypeError, ValueError):
         return default
+    if not math.isfinite(parsed):
+        parsed = default
     return min(max(parsed, minimum), maximum)
 
 
@@ -61,7 +63,7 @@ def _bounded_int(value: Any, default: int, minimum: int, maximum: int) -> int:
     return min(max(parsed, minimum), maximum)
 
 
-def review_quality_settings(config: dict | None) -> dict:
+def review_quality_settings(config: dict | None, chapter: int | None = None) -> dict:
     """读取兼容旧项目的正文质量门禁配置。"""
     source = config if isinstance(config, dict) else {}
     quality = source.get("quality") if isinstance(source.get("quality"), dict) else {}
@@ -102,12 +104,17 @@ def review_quality_settings(config: dict | None) -> dict:
         for dimension, default in DEFAULT_CRITICAL_DIMENSION_MIN_SCORES.items()
     }
     return {
-        "review_min_score": review_min_score,
+        "review_min_score": golden_min_score if chapter is not None and 1 <= chapter <= 3 else review_min_score,
         "golden_chapter_min_score": golden_min_score,
         "scene_realization_min_rate": scene_realization_min_rate,
         "max_repair_tasks": max_repair_tasks,
         "critical_dimension_min_scores": critical_dimension_min_scores,
     }
+
+
+def review_min_score_for_chapter(config: dict | None, chapter: int | None) -> float:
+    """审稿、修订和发布共用的实际门槛，前三章不得低于普通章。"""
+    return review_quality_settings(config, chapter)["review_min_score"]
 
 
 def evaluate_review_quality_gate(
@@ -116,10 +123,13 @@ def evaluate_review_quality_gate(
     config: dict | None,
     *,
     base_reasons: list[str] | None = None,
+    chapter: int | None = None,
 ) -> dict:
     """根据审稿分数和本地检查结果生成可持久化的质量门禁结论。"""
-    settings = review_quality_settings(config)
+    settings = review_quality_settings(config, chapter)
     reasons = [str(item).strip() for item in (base_reasons or []) if str(item).strip()]
+    if isinstance(review_data, dict) and review_data.get("verdict") in ("需修改", "需重写"):
+        reasons.append("审稿明确要求修订")
     score = review_data.get("overall_score") if isinstance(review_data, dict) else None
     if type(score) not in (int, float) or not math.isfinite(score) or not 0 <= score <= 10:
         reasons.append("审稿总分缺失或非法")

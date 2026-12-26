@@ -25,7 +25,7 @@ TOOLS_ROOT = Path(__file__).resolve().parent.parent
 if str(TOOLS_ROOT) not in sys.path:
     sys.path.insert(0, str(TOOLS_ROOT))
 
-from core.json_repair import fix_inner_quotes, fix_truncated_json
+from core.json_repair import fix_inner_quotes
 from core.llm_client import LLMError, call_llm
 from core.workflow_state import atomic_write_json
 
@@ -138,7 +138,7 @@ def extract_arc_progress(
 {{"protagonist": "{protagonist_name or "主角"}", "current_stage": "origin/trigger/inner_conflict/turning_point/awakening/destination", "stage_evidence": "一句话说明判断依据（引用本章具体情节）"}}
 
 第{chapter}章正文：
-{text[:6000]}"""
+{text}"""
     cfg = config.get("arc_state", {})
     try:
         raw = call_llm(
@@ -159,10 +159,10 @@ def extract_arc_progress(
                 "stage_evidence": "", "chapter": chapter, "error": str(exc)}
 
     parsed = _parse_json(raw)
-    stage = parsed.get("current_stage", prev_stage or "")
+    stage = parsed.get("current_stage")
     # 校验 stage 合法性
     if stage not in ARC_STAGES:
-        stage = prev_stage or ARC_STAGES[0]
+        return {"chapter": chapter, "error": "缺少有效的 current_stage"}
     result = {
         "protagonist": parsed.get("protagonist", protagonist_name),
         "current_stage": stage,
@@ -180,7 +180,7 @@ def _parse_json(raw: str) -> dict:
         text = text.split("```json", 1)[1].split("```", 1)[0].strip()
     elif "```" in text:
         text = text.split("```", 1)[1].split("```", 1)[0].strip()
-    for cand in (text, fix_inner_quotes(text), fix_truncated_json(text)):
+    for cand in (text, fix_inner_quotes(text)):
         try:
             data = json.loads(cand)
             if isinstance(data, dict):

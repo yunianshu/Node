@@ -94,14 +94,16 @@ DEFAULT_CONFIG = {
         "max_consecutive_failures": 5,
     },
     "book_reviewer": {
+        "provider": "glm",
+        "model": "glm-4.6",
         "enabled": True,
         "required_on_finish": True,
         "min_score": 8.5,
         "workers": 5,
         "max_full_chapters": 16,
-        "repair_relationship_targets_on_failure": True,
+        "repair_relationship_targets_on_failure": False,
         "max_relationship_repair_chapters": 10,
-        "repair_human_warmth_streaks_on_failure": True,
+        "repair_human_warmth_streaks_on_failure": False,
         "max_human_warmth_repair_chapters": 10,
         "auto_resume_after_repair": False,
         "max_auto_resume_cycles": 1,
@@ -194,7 +196,7 @@ DEFAULT_CONFIG = {
 
 # 生成端 Agent 与审查端 Agent 分组；两端的 (provider, model) 必须不同。
 GENERATOR_LLM_SECTIONS = ("planner", "outliner", "writer", "polisher")
-REVIEWER_LLM_SECTIONS = ("reviewer", "outline_reviewer")
+REVIEWER_LLM_SECTIONS = ("reviewer", "outline_reviewer", "book_reviewer")
 
 STANDARD_PROJECT_DIRS = (
     "chapters/outline",
@@ -421,12 +423,12 @@ def build_origin_fact_directive(origin_materials: str, *, limit: int = 8) -> str
     if not terms:
         return ""
     clauses = extract_origin_fact_clauses(origin_materials, limit=3)
-    clause_line = f"- 必须兑现的事实短句：{'；'.join(clauses)}\n" if clauses else ""
+    clause_line = f"- 不可违背的事实短句：{'；'.join(clauses)}\n" if clauses else ""
     return (
         "## origin/facts 本章事实落点\n"
         f"- 可选事实线索：{'、'.join(terms)}\n"
         f"{clause_line}"
-        "- 本章必须主动选择并落地 1-2 条事实线索，让人物、地点、旧事、物件或关系进入剧情现场；"
+        "- 只在当前场景相关时使用线索，不为凑数复述设定；"
         "不得只模仿 origin/style 的语气而忽略事实素材。\n"
     )
 
@@ -520,24 +522,29 @@ def resolve_agent_qps(
         return float(DEFAULT_CONFIG["api_qps"])
 
 
+def resolved_role_models(config: dict) -> dict[str, tuple[str, str]]:
+    """与实际请求使用相同的环境覆盖和默认值；供应商别名不构成模型隔离。"""
+    from core.llm_client import resolve_provider, resolve_model
+
+    aliases = {"moonshot": "kimi", "zhipu": "glm", "zai": "glm", "openai-compatible": "openai_compatible"}
+    models = {}
+    for section in GENERATOR_LLM_SECTIONS + REVIEWER_LLM_SECTIONS:
+        if section == "book_reviewer" and not config.get(section, {}).get("enabled", section in config):
+            continue
+        provider = resolve_provider(config, section)
+        models[section] = (aliases.get(provider, provider), resolve_model(config, section).lower())
+    return models
+
+
 def validate_model_separation(config: dict) -> None:
     """校验审查端与生成端的 LLM (provider, model) 不得相同。
 
     违规时抛 ValueError，阻断流程——质量检查必须用与生成不同的模型，
     避免同模型自审带来的系统性偏差。
     """
-    from core.llm_client import resolve_provider, resolve_model
-
-    def identity(section: str) -> tuple[str, str]:
-        provider = str(resolve_provider(config, section)).lower()
-        try:
-            model = str(resolve_model(config, section)).lower()
-        except Exception as exc:
-            model = ""
-        return provider, model
-
-    generator_ids = {section: identity(section) for section in GENERATOR_LLM_SECTIONS}
-    reviewer_ids = {section: identity(section) for section in REVIEWER_LLM_SECTIONS}
+    models = resolved_role_models(config)
+    generator_ids = {k: models[k] for k in GENERATOR_LLM_SECTIONS}
+    reviewer_ids = {k: models[k] for k in REVIEWER_LLM_SECTIONS if k in models}
 
     for review_section, review_identity in reviewer_ids.items():
         for gen_section, gen_identity in generator_ids.items():

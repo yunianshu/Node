@@ -32,11 +32,12 @@ from core.json_repair import parse_score as _parse_score, strip_json_markdown as
 from core.review_ai_client import ReviewAIError, call_review_ai
 from core.ai_flavor_detector import detect_ai_flavor, evaluate_ai_gate
 from core.review_quality import (evaluate_review_quality_gate, review_quality_settings,
-                                content_sha256, read_manuscript, review_matches_text)
+                                content_sha256, read_manuscript)
 # 微信推送已禁用，改由 coordinator 统一推送进度
 # from core.push_notifier import push_stage_complete
 from core.workflow_state import (
-    load_outline_chapter, load_review_status, review_dir,
+    analyze_chapter_text as check_structure, atomic_write_json, load_quality_rules,
+    load_outline_chapter, manuscript_review_issues, review_dir,
     scan_chapter_status, write_status_file, highest_contiguous, report_path,
 )
 from core.outline_quality_gate import cast_name_set, clean_char_name
@@ -71,23 +72,22 @@ def init_project(project_dir: str | Path) -> None:
 
 def analyze_chapter_text(chapter_content: str) -> dict:
     text = chapter_content.strip()
-    length = len(text)
+    rules = load_quality_rules(config=CONFIG)
+    length, grade, structure_ok, structure_issues = check_structure(text, rules=rules)
     paragraph_count = len([p for p in text.splitlines() if p.strip()])
     dialogue_count = text.count("\u201c") + text.count('"')
     issues = []
 
-    quality = CONFIG.get("quality", {}) if CONFIG else {}
-    min_words = int(quality.get("min_chapter_words", 5000))
-    max_words = int(quality.get("max_chapter_words", 12000))
-    hard_fail_min = int(quality.get("hard_fail_min_chapter_words", 3000))
-    warn_min = int(quality.get("warn_min_chapter_words", min_words - 200))
-    warn_max = int(quality.get("warn_max_chapter_words", max_words + 3000))
+    min_words = int(rules["min_chapter_words"])
+    max_words = int(rules["max_chapter_words"])
+    warn_min = int(rules["warn_min_chapter_words"])
+    warn_max = int(rules["warn_max_chapter_words"])
 
     if length < warn_min:
         issues.append(f"字数低于{warn_min}字，当前{length}字")
     if length > warn_max:
         issues.append(f"字数超过{warn_max}字，当前{length}字")
-    if paragraph_count < 20:
+    if paragraph_count < int(rules["min_paragraphs"]):
         issues.append(f"段落数量偏少，当前{paragraph_count}段")
     if dialogue_count < 4:
         issues.append("对话标记偏少，可能缺少角色互动")
@@ -97,7 +97,9 @@ def analyze_chapter_text(chapter_content: str) -> dict:
         "paragraph_count": paragraph_count,
         "dialogue_marker_count": dialogue_count,
         "issues": issues,
-        "local_ok": not issues,
+        "local_ok": structure_ok and not issues,
+        "structure_grade": grade,
+        "structure_issues": [] if structure_ok else structure_issues,
     }
 
 
@@ -456,6 +458,7 @@ def _partial_review_from_raw(chapter_number: int, content: str, local_analysis: 
     return {
         "chapter_number": chapter_number,
         "status": "parse_error",
+        "revision_blocked": True,
         "reported_overall_score": score,
         "reported_verdict": verdict,
         "verdict": "需修改",
@@ -492,19 +495,11 @@ def _normalize_review_tasks(review_data: dict, max_repair_tasks: int) -> None:
 
 
 def _build_repair_tasks(review_data: dict, gate_reasons: list[str], limit: int) -> list[str]:
-    """将审稿意见和确定性门禁原因整理为 Writer 可执行的有限任务集。"""
+    """只转发编辑建议；缺陷、分数和门禁原因在独立字段中保留。"""
     tasks: list[str] = []
-    for field in ("suggestions", "continuity_issues", "weaknesses"):
-        values = review_data.get(field)
-        if not isinstance(values, list):
-            continue
-        for value in values:
-            text = str(value or "").strip()
-            if text and text not in tasks:
-                tasks.append(text)
-    for reason in gate_reasons:
-        text = str(reason or "").strip()
-        if text and text not in tasks:
+    for value in review_data.get("suggestions", []):
+        text = str(value or "").strip()
+        if text and text not in tasks and text not in gate_reasons:
             tasks.append(text)
     return tasks[:limit]
 
@@ -611,16 +606,15 @@ def review_chapter(
     chapter_content = read_manuscript(chapter_file)
     snapshot_sha256 = content_sha256(chapter_content)
     if review_file.exists() and not force:
-        configured_min_score = review_quality_settings(CONFIG)["review_min_score"]
-        _, status, _, ok = load_review_status(review_file, configured_min_score)
-        cached = load_json(review_file)
-        if (ok and cached.get("chapter_number") == chapter_number
-                and review_matches_text(cached, chapter_content)
-                and evaluate_review_quality_gate(cached, cached.get("local_analysis", {}), CONFIG)["passed"]):
+        try:
+            cached = load_json(review_file)
+        except (OSError, ValueError):
+            cached = {}
+        issues = manuscript_review_issues(cached, chapter_content, chapter_number, CONFIG, NOVELS_DIR)
+        if not issues:
             log(f"[Reviewer] 第{chapter_number}章已有有效审查报告，跳过")
-            with open(review_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        log(f"[Reviewer] 第{chapter_number}章审查报告无效（{status}），重新审查")
+            return cached
+        log(f"[Reviewer] 第{chapter_number}章审查报告无效（{issues}），重新审查")
 
     local_analysis = analyze_chapter_text(chapter_content)
     try:
@@ -646,7 +640,7 @@ def review_chapter(
     local_analysis["relationship_obligation_detection"] = detect_relationship_obligation(
         chapter_content, chapter_number
     )
-    review_settings = review_quality_settings(CONFIG)
+    review_settings = review_quality_settings(CONFIG, chapter_number)
     local_analysis["scene_realization_detection"] = detect_scene_realization(
         chapter_content,
         chapter_outline,
@@ -682,8 +676,13 @@ def review_chapter(
     max_repair_tasks = review_settings["max_repair_tasks"]
     min_words = int(quality.get("min_chapter_words", 5000))
     max_words = int(quality.get("max_chapter_words", 12000))
-    warn_min = int(quality.get("warn_min_chapter_words", min_words - 200))
-    warn_max = int(quality.get("warn_max_chapter_words", max_words + 3000))
+    # 词表统计只写入诊断报告，不作为审稿要求或返修任务。
+    hard_gate_reasons = list(local_analysis["structure_issues"])
+    absent = local_analysis["character_presence"].get("absent", [])
+    if absent:
+        hard_gate_reasons.append("大纲要求角色在正文缺失：" + "、".join(str(item) for item in absent[:3]))
+    ai_gate = evaluate_ai_gate(ai_flavor)
+    hard_gate_reasons.extend(ai_gate["reasons"])
 
     retry_contract = ""
     if _semantic_errors:
@@ -719,13 +718,13 @@ payoff_intensity 评价本章的阅读收获；安静的认识变化、后果消
 {ORIGIN_MATERIALS or '（无）'}
 ## 正文全文
 {content_sample}
-## 本地检查
-{json.dumps(local_analysis, ensure_ascii=False, indent=2)}
+## 本地阻断项（没有阻断项时无需为本地检测修改文本）
+{json.dumps(hard_gate_reasons, ensure_ascii=False)}
 
 重点检查：人物行为与认知依据、核心事件因果、时间/地点/伤势/资源连续性、
 设定冲突、严重重复和妨碍理解的语句。风格意见须引用具体原文并说明实际阅读影响。
 缺少某个词、某种物件、反转或潜台词不能证明缺少人情味或场景。
-字数范围 {min_words}-{max_words}；角色实际缺失和字数违规属于本地硬检查。
+字数范围 {min_words}-{max_words}；角色实际缺失、正文截断、严重重复和字数违规属于本地硬检查。
 总分低于 {review_min_score} 或有实际硬伤时给“需修改”，并定位需要修订的补丁；
 达标且无硬伤时给“通过”。修改应解决具体问题，不追求统一的“更生动、更紧张”。
 edits、weaknesses、suggestions、continuity_issues 最多 {max_repair_tasks} 条，strengths 最多两条，可以为空；每条编辑引用原稿唯一的 old/after 锚点。
@@ -771,18 +770,18 @@ edits、weaknesses、suggestions、continuity_issues 最多 {max_repair_tasks} �
         review_data = {
             "chapter_number": chapter_number,
             "status": "failed",
+            "revision_blocked": True,
             "content_sha256": snapshot_sha256,
             "local_analysis": local_analysis,
         }
-        review_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(review_file, "w", encoding="utf-8") as f:
-            json.dump(review_data, f, ensure_ascii=False, indent=2)
+        atomic_write_json(review_file, review_data)
         return review_data
 
     try:
         content = _extract_json_text(content)
         review_data = json.loads(content)
         review_data["status"] = "completed"
+        review_data.pop("revision_blocked", None)
         review_data["local_analysis"] = local_analysis
 
         # 将 overall_score 统一转为 float，避免字符串类型导致 schema 校验失败
@@ -792,8 +791,6 @@ edits、weaknesses、suggestions、continuity_issues 最多 {max_repair_tasks} �
         if isinstance(scores, dict):
             for k, v in list(scores.items()):
                 scores[k] = _parse_score(v)
-        _normalize_review_tasks(review_data, max_repair_tasks)
-
         contract_errors: list[str] = []
         score = review_data.get("overall_score")
         verdict = review_data.get("verdict")
@@ -810,42 +807,21 @@ edits、weaknesses、suggestions、continuity_issues 最多 {max_repair_tasks} �
                 contract_errors.append(f"{field} 缺失或不是数组")
         if not isinstance(review_data.get("summary"), str) or not review_data["summary"].strip():
             contract_errors.append("summary 缺失")
-
-        hard_gate_reasons: list[str] = []
-        if not local_analysis.get("word_count_ok", False):
-            hard_gate_reasons.append("正文字数未通过本地范围检查")
-        absent = (local_analysis.get("character_presence") or {}).get("absent")
-        if isinstance(absent, list) and absent:
-            hard_gate_reasons.append("大纲要求角色在正文缺失：" + "、".join(str(item) for item in absent[:3]))
-        hard_gate_reasons.extend(evaluate_ai_gate(ai_flavor)["reasons"])
+        _normalize_review_tasks(review_data, max_repair_tasks)
 
         quality_gate = evaluate_review_quality_gate(
             review_data,
             local_analysis,
             CONFIG,
             base_reasons=hard_gate_reasons,
+            chapter=chapter_number,
         )
-        if isinstance(score, (int, float)):
-            if not quality_gate["passed"] or verdict in {"需修改", "需重写"}:
-                review_data["reported_overall_score"] = score
-                review_data["overall_score"] = min(score, round(review_min_score - 0.1, 2))
-                score = review_data["overall_score"]
-                review_data["verdict"] = "需修改"
-                verdict = "需修改"
-            elif verdict == "通过":
-                if score < review_min_score:
-                    review_data["verdict"] = "需修改"
-                    verdict = "需修改"
-
-        if not quality_gate["passed"]:
-            weaknesses = review_data.get("weaknesses")
-            if isinstance(weaknesses, list):
-                for reason in quality_gate["reasons"]:
-                    if reason not in weaknesses:
-                        weaknesses.append(reason)
-                review_data["weaknesses"] = weaknesses[:max_repair_tasks]
-
-        score = review_data.get("overall_score")
+        if isinstance(score, (int, float)) and not quality_gate["passed"]:
+            review_data["reported_overall_score"] = score
+            score = min(score, max(0, round(review_min_score - 0.1, 2)))
+            review_data["overall_score"] = score
+            verdict = "需修改"
+            review_data["verdict"] = verdict
         if isinstance(score, (int, float)) and score < review_min_score:
             weaknesses = review_data.get("weaknesses")
             if not isinstance(weaknesses, list) or not weaknesses:
@@ -874,6 +850,9 @@ edits、weaknesses、suggestions、continuity_issues 最多 {max_repair_tasks} �
                     continue
                 if not isinstance(anchor, str) or not anchor.strip() or anchor not in chapter_content:
                     contract_errors.append(f"edits[{index}] 原文锚点无法定位")
+                    continue
+                if chapter_content.find(anchor, chapter_content.find(anchor) + 1) >= 0:
+                    contract_errors.append(f"edits[{index}] 原文锚点不唯一")
                     continue
                 if edit_type != "delete" and (not isinstance(replacement, str) or not replacement.strip()):
                     contract_errors.append(f"edits[{index}] 修改后文本缺失")
@@ -915,8 +894,9 @@ edits、weaknesses、suggestions、continuity_issues 最多 {max_repair_tasks} �
             review_data["status"] = "invalid_review"
             review_data["verdict"] = "需修改"
             review_data["review_contract_errors"] = contract_errors
+            review_data["revision_blocked"] = True
         review_data["quality_gate"] = quality_gate
-        review_data["repair_tasks"] = _build_repair_tasks(
+        review_data["repair_tasks"] = [] if contract_errors else _build_repair_tasks(
             review_data,
             quality_gate["reasons"],
             max_repair_tasks,
@@ -943,9 +923,7 @@ edits、weaknesses、suggestions、continuity_issues 最多 {max_repair_tasks} �
         review_data = _partial_review_from_raw(chapter_number, content, local_analysis)
 
     review_data["content_sha256"] = snapshot_sha256
-    review_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(review_file, "w", encoding="utf-8") as f:
-        json.dump(review_data, f, ensure_ascii=False, indent=2)
+    atomic_write_json(review_file, review_data)
 
     overall = review_data.get("overall_score", "N/A")
     verdict = review_data.get("verdict", "N/A")
@@ -959,7 +937,7 @@ def _refresh_status(start: int, end: int) -> None:
     """扫描处理过的章节，增量更新 chapter_status.json 和 progress.json"""
     try:
         log(f"[Reviewer] 刷新状态文件 ({start}-{end})...")
-        statuses = scan_chapter_status(NOVELS_DIR, start, end, use_cache=False)
+        statuses = scan_chapter_status(NOVELS_DIR, 1, CONFIG["total_chapters"], use_cache=True)
         write_status_file(NOVELS_DIR, statuses.values())
 
         progress_file = report_path(NOVELS_DIR, "progress.json")
@@ -974,11 +952,8 @@ def _refresh_status(start: int, end: int) -> None:
                 "failed_chapters": [],
             }
 
-        all_statuses = scan_chapter_status(NOVELS_DIR, 1, CONFIG["total_chapters"], use_cache=False)
-        progress["last_reviewed_chapter"] = highest_contiguous(all_statuses, 1, "review_ok")
-        progress_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(progress_file, "w", encoding="utf-8") as f:
-            json.dump(progress, f, ensure_ascii=False, indent=2)
+        progress["last_reviewed_chapter"] = highest_contiguous(statuses, 1, "review_ok")
+        atomic_write_json(progress_file, progress)
 
         log(f"[Reviewer] 状态刷新完成，last_reviewed_chapter={progress['last_reviewed_chapter']}")
     except Exception as e:
@@ -997,6 +972,7 @@ def main():
     parser.add_argument("--chapter-file", type=str, default="", help="候选模式：审查指定正文文件")
     parser.add_argument("--review-file", type=str, default="", help="候选模式：审查报告写入指定文件")
     parser.add_argument("--force", action="store_true", help="强制重审当前正文，禁止复用缓存")
+    parser.add_argument("--no-refresh", action="store_true", help="由调度器统一刷新进度，不写全书进度文件")
     args = parser.parse_args()
 
     try:
@@ -1034,7 +1010,7 @@ def main():
         )
         if result.get("status") != "completed":
             failed += 1
-        if not (args.chapter_file or args.review_file):
+        if not (args.chapter_file or args.review_file or args.no_refresh):
             _refresh_status(args.chapter, args.chapter)
     else:
         for ch in range(args.start, args.end + 1):
@@ -1042,7 +1018,8 @@ def main():
             if result.get("status") != "completed":
                 failed += 1
             time.sleep(1)
-        _refresh_status(args.start, args.end)
+        if not args.no_refresh:
+            _refresh_status(args.start, args.end)
 
     # 获取书名并发送推送
     title = "本小说"

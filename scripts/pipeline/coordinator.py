@@ -13,6 +13,9 @@ if str(TOOLS_ROOT) not in sys.path:
     sys.path.insert(0, str(TOOLS_ROOT))
 
 import argparse
+from tempfile import TemporaryDirectory
+from core import chapter_revision as revision, chapter_state
+from core.novel_config import resolved_role_models
 import json
 import os
 import queue
@@ -41,6 +44,7 @@ from core.workflow_state import (
 )
 from pipeline import draft_gate as draft_gate_module
 from pipeline import outline_gate as outline_gate_module
+from maintenance import book_reviewer
 configure_stdio()
 
 PIPELINE_SCRIPTS = {
@@ -138,8 +142,8 @@ class CoordinatorRuntime:
     def _candidate_review_file(self, chapter: int, candidate_id: int) -> Path:
         return _candidate_review_file(chapter, candidate_id)
 
-    def _drop_text_artifacts(self, chapter: int, *, reason: str) -> None:
-        _drop_text_artifacts(chapter, reason=reason)
+    def _record_revision_baseline(self, chapter: int, *, reason: str) -> None:
+        _record_revision_baseline(chapter, reason=reason)
 
     def _review_feedback(self, review_data: dict, chapter: int, gate: str, round_no: int, attempt: int, label: str = "") -> dict:
         return _review_feedback(review_data, chapter, gate, round_no, attempt, label=label)
@@ -188,7 +192,11 @@ def init_project(project_dir: str | Path) -> None:
     CHARACTERS_FILE = NOVELS_DIR / "characters.json"
     PROGRESS_FILE = report_path(NOVELS_DIR, "progress.json")
     LOG_FILE = LOGS_DIR / "coordinator.log"
+    revision.recover(NOVELS_DIR)
     CONFIG = load_config(NOVELS_DIR)
+    log("[Coordinator] 模型配置：" + "，".join(
+        f"{role}={provider}/{model}" for role, (provider, model) in resolved_role_models(CONFIG).items()
+    ))
 
 def get_book_title():
     if WORLD_FILE.exists():
@@ -443,20 +451,22 @@ def load_progress():
     }
 
 def save_progress(progress):
-    PROGRESS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
-        json.dump(progress, f, ensure_ascii=False, indent=2)
+    atomic_write_json(PROGRESS_FILE, progress)
 
 
-def refresh_progress_from_status(progress: dict | None = None) -> dict:
+def refresh_progress_from_status(progress: dict | None = None, *, statuses: dict | None = None) -> dict:
     """Refresh progress from authoritative chapter artifacts, not stale progress.json."""
     progress = dict(progress or load_progress())
-    statuses = scan_chapter_status(NOVELS_DIR, 1, CONFIG["total_chapters"])
+    if statuses is None:
+        statuses = scan_chapter_status(NOVELS_DIR, 1, CONFIG["total_chapters"], use_cache=True)
     write_status_file(NOVELS_DIR, statuses.values())
     progress["last_outline_reviewed_chapter"] = highest_contiguous(statuses, 1, "outline_review_ok")
     progress["last_generated_chapter"] = highest_contiguous(statuses, 1, "draft_ok")
     progress["last_reviewed_chapter"] = highest_contiguous(statuses, 1, "review_ok")
     progress["last_final_chapter"] = highest_contiguous(statuses, 1, "final_ok")
+    blocked = chapter_state.first_pending(NOVELS_DIR, CONFIG["total_chapters"] + 1)
+    if blocked:
+        progress["last_final_chapter"] = min(progress["last_final_chapter"], blocked - 1)
     progress.setdefault("failed_chapters", [])
     save_progress(progress)
     return progress
@@ -563,7 +573,7 @@ def _load_best_score(chapter: int) -> float:
 def _save_best_draft(chapter: int, score: float, source: Path) -> None:
     best_draft = _best_draft_file(chapter)
     best_score = _best_score_file(chapter)
-    best_draft.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    best_draft.write_bytes(source.read_bytes())
     best_score.write_text(
         json.dumps({"score": score, "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}, ensure_ascii=False),
         encoding="utf-8",
@@ -575,7 +585,7 @@ def _restore_best_draft(chapter: int) -> float:
     if not best_draft.exists():
         return 0.0
     current = _draft_file(chapter)
-    current.write_text(best_draft.read_text(encoding="utf-8"), encoding="utf-8")
+    current.write_bytes(best_draft.read_bytes())
     score = _load_best_score(chapter)
     log(f"[Coordinator] 第{chapter}章从 {best_draft} 恢复最佳草稿 {score} 分")
     return score
@@ -588,69 +598,13 @@ def _review_feedback(review_data: dict, chapter: int, gate: str, round_no: int, 
             return []
         return [item for item in value if str(item or "").strip()][:limit]
 
-    def targeted_repairs() -> list[str]:
-        if gate != "draft":
-            return []
-        local = review_data.get("local_analysis")
-        if not isinstance(local, dict):
-            return []
-        human = local.get("human_warmth_detection")
-        repairs = []
-        if isinstance(human, dict) and human.get("passed") is False:
-            issues = [str(v).strip() for v in human.get("issues", []) if str(v).strip()]
-            if any("human_anchor" in issue or "锚点" in issue for issue in issues):
-                repairs.append("重写时必须把大纲 human_anchor 落进一个具体现场，用生活物件、行动和对白推动剧情，不能只写心理旁白。")
-            if any("生活压力" in issue for issue in issues):
-                repairs.append("补出本章现实生活压力：钱、饭、病痛、工作、身份成本或体面损失必须影响人物选择。")
-            if any("关系" in issue or "牵挂" in issue for issue in issues):
-                repairs.append("补出关系牵挂或亏欠回声：至少一名配角要有主动选择、误会变化、照料动作或未说出口的真话。")
-            if any("物件" in issue for issue in issues):
-                repairs.append("加入一个可触摸生活物件，并让它承载旧账、承诺、亏欠或告别的潜台词。")
-            if any("互动" in issue or "对白" in issue for issue in issues):
-                repairs.append("增加带问句或试探意味的对白，让人物不把动机一次说透，而是通过回避、追问或停顿露出潜台词。")
-        origin_fact = local.get("origin_fact_reference_detection")
-        if isinstance(origin_fact, dict) and origin_fact.get("needs_attention") is True:
-            missing_clauses = [
-                str(item.get("clause", "") if isinstance(item, dict) else item).strip()
-                for item in origin_fact.get("missing_fact_clauses_sample", [])
-                if str(item.get("clause", "") if isinstance(item, dict) else item).strip()
-            ][:2]
-            fact_terms = [
-                str(v).strip()
-                for v in origin_fact.get("fact_terms_sample", [])
-                if str(v).strip()
-            ][:6]
-            if missing_clauses:
-                repairs.append(
-                    "重写时必须兑现 origin/facts 的事实短句，不能只借用人名/地名。"
-                    f"优先落地：{'；'.join(missing_clauses)}。"
-                )
-            elif fact_terms:
-                repairs.append(
-                    "重写时必须引用 origin/facts 的事实素材，至少让其中一个人物、地点、旧事或物件进入正文现场。"
-                    f"可用事实线索：{'、'.join(fact_terms)}。"
-                )
-            else:
-                repairs.append("重写时必须引用 origin/facts 的事实素材，不能只模仿 style 风格样本。")
-        relationship = local.get("relationship_obligation_detection")
-        if (
-            isinstance(relationship, dict)
-            and relationship.get("required") is True
-            and relationship.get("passed") is False
-        ):
-            pair = str(relationship.get("pair", "")).strip() or "上一章延续关系"
-            pressure = str(relationship.get("pressure", "")).strip()
-            repairs.append(
-                f"重写时必须兑现关系任务【{pair}】：{pressure[:120]}。"
-                "安排双方同场或明确互动，写出潜台词对白、照料/回避/补偿动作和关系变化结果。"
-            )
-        if not repairs and isinstance(human, dict) and human.get("passed") is False:
-            repairs.append("优先修复 human_warmth_detection 失败项：让本章有生活压力、关系牵挂、具体物件和人的反应。")
-        return list(dict.fromkeys(repairs))[:max_repair_tasks]
-
+    # 本地词频、关系与场景命中率仅留在诊断报告。补丁必须绑定实际审稿稿件。
+    editable = gate != "draft" or review_data.get("status") == "completed"
     return {
         "chapter": chapter,
         "gate": gate,
+        "content_sha256": review_data.get("content_sha256", ""),
+        "revision_blocked": review_data.get("revision_blocked") is True,
         "round": round_no,
         "attempt": attempt,
         "label": label,
@@ -662,11 +616,10 @@ def _review_feedback(review_data: dict, chapter: int, gate: str, round_no: int, 
         "suggestions": limited_list(review_data.get("suggestions", [])),
         "continuity_issues": limited_list(review_data.get("continuity_issues", [])),
         "summary": review_data.get("summary", ""),
-        "edits": limited_list(review_data.get("edits", [])),
+        "edits": limited_list(review_data.get("edits", [])) if editable else [],
         "repair_tasks": limited_list(review_data.get("repair_tasks", [])),
         "quality_gate": review_data.get("quality_gate", {}),
-        "local_analysis": review_data.get("local_analysis", {}),
-        "targeted_repairs": targeted_repairs(),
+        "local_analysis": review_data.get("local_analysis", {}) if gate != "draft" else {},
         "raw_response": review_data.get("raw_response", ""),
         "review_contract_errors": review_data.get("review_contract_errors", []),
     }
@@ -750,6 +703,9 @@ def _feedback_review_window(reviews: list[dict], limit: int = 3) -> list[dict]:
 
 
 def _write_gate_feedback(chapter: int, gate: str, reviews: list[dict], round_no: int) -> Path:
+    if gate == "draft":
+        # writer 失败不产生新稿；一旦重审，不得把更早、分数更高的稿件意见带回来。
+        reviews = [item for item in reviews if item.get("status") != "writer_failed"][-1:]
     analysis = _failure_analysis(chapter, gate, reviews)
     payload = {
         f"{chapter}": {
@@ -761,8 +717,7 @@ def _write_gate_feedback(chapter: int, gate: str, reviews: list[dict], round_no:
         }
     }
     feedback_file = LOGS_DIR / f"{gate}_feedback_ch{chapter:04d}_round{round_no}.json"
-    feedback_file.parent.mkdir(parents=True, exist_ok=True)
-    feedback_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(feedback_file, payload)
     return feedback_file
 
 def _write_failure_report(chapter: int, gate: str, reviews: list[dict]) -> dict:
@@ -835,9 +790,6 @@ def _outline_lookahead_window(chapter: int, end: int, lookahead: int) -> tuple[i
 def _load_outline_failure_report(chapter: int) -> dict:
     return outline_gate_module.load_outline_failure_report(_runtime(), chapter)
 
-def _drop_outline_artifacts(chapter: int) -> None:
-    return outline_gate_module.drop_outline_artifacts(_runtime(), chapter)
-
 def _read_json_safely(path: Path) -> dict:
     if not path.exists():
         return {}
@@ -904,7 +856,7 @@ def _artifact_snapshot(path: Path, label: str) -> dict | None:
         return {"relationship_state": _relationship_state_summary(_read_json_safely(path))}
     return None
 
-def _drop_text_artifacts(chapter: int, *, reason: str) -> None:
+def _record_revision_baseline(chapter: int, *, reason: str) -> None:
     records = []
     for path, label in (
         (_draft_file(chapter), "初稿"),
@@ -918,15 +870,6 @@ def _drop_text_artifacts(chapter: int, *, reason: str) -> None:
         snapshot = _artifact_snapshot(path, label)
         if snapshot:
             record["pre_delete_snapshot"] = snapshot
-        if path.exists():
-            try:
-                path.unlink()
-                record["deleted"] = True
-            except Exception as exc:
-                record["error"] = str(exc)
-                log(f"[WARNING] 删除第{chapter}章{label}失败 {path}: {exc}")
-            else:
-                log(f"[Coordinator] 删除第{chapter}章{label}，原因: {reason}")
         records.append(record)
     _write_text_cleanup_audit(chapter, reason=reason, records=records)
 
@@ -943,68 +886,63 @@ def _write_text_cleanup_audit(chapter: int, *, reason: str, records: list[dict])
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
-def _repair_later_overlap(chapter: int, report: dict) -> int | None:
-    return outline_gate_module.repair_later_overlap(_runtime(), chapter, report)
+def _repair_later_overlap(chapter: int, report: dict, end: int) -> int | None:
+    return outline_gate_module.repair_later_overlap(_runtime(), chapter, report, end)
 
 def ensure_outline_lookahead(chapter: int, end: int, lookahead: int) -> tuple[bool, int | None]:
     return outline_gate_module.ensure_outline_lookahead(_runtime(), chapter, end, lookahead)
 
 
-def _extract_post_chapter_states(chapter: int) -> None:
-    """正文通过门禁后抽取角色状态、成长弧线和关系欠账，供下一章 writer 注入。
+def _extract_post_chapter_states(chapter: int) -> bool:
+    return chapter_state.sync_chapter(NOVELS_DIR, CONFIG, chapter, log)
 
-    三个抽取彼此无依赖——并行执行以省一轮往返延迟。
-    """
-    final_file = NOVELS_DIR / "chapters" / "final" / f"chapter_{chapter:04d}.txt"
-    draft_file = NOVELS_DIR / "chapters" / "draft" / f"chapter_{chapter:04d}.txt"
-    src = final_file if final_file.exists() else draft_file
-    if not src.exists():
-        log(f"[Coordinator] 第{chapter}章正文文件不存在，跳过状态抽取")
-        return
-    text = src.read_text(encoding="utf-8")
-    characters_meta = {}
-    chars_file = NOVELS_DIR / "characters.json"
-    if chars_file.exists():
-        try:
-            import json as _json
-            characters_meta = _json.loads(chars_file.read_text(encoding="utf-8"))
-        except Exception as exc:
-            pass
 
-    def _extract_character_states() -> None:
-        try:
-            from core.character_state import extract_character_states
-            extract_character_states(NOVELS_DIR, CONFIG, chapter, text, characters_meta)
-            log(f"[Coordinator] 第{chapter}章角色状态快照已抽取")
-        except Exception as _cse:
-            log(f"[Coordinator] 角色状态抽取异常（忽略）: {_cse}")
+def _complete_manuscript(chapter: int, *, ready: bool = False) -> bool:
+    if not ready and not process_draft_gate(chapter):
+        return False
+    if not _final_ai_flavor_check(chapter):
+        return False
+    return _extract_post_chapter_states(chapter)
 
-    def _extract_arc_progress() -> None:
-        try:
-            from core.arc_state import extract_arc_progress
-            extract_arc_progress(NOVELS_DIR, CONFIG, chapter, text, characters_meta)
-            log(f"[Coordinator] 第{chapter}章成长弧线进度已抽取")
-        except Exception as _ase:
-            log(f"[Coordinator] 弧线进度抽取异常（忽略）: {_ase}")
 
-    def _extract_relationship_states() -> None:
-        try:
-            from core.relationship_state import extract_relationship_states
-            extract_relationship_states(NOVELS_DIR, CONFIG, chapter, text, characters_meta)
-            log(f"[Coordinator] 第{chapter}章关系欠账快照已抽取")
-        except Exception as _rse:
-            log(f"[Coordinator] 关系欠账抽取异常（忽略）: {_rse}")
-
-    # 三个抽取互相独立，并行跑以省一轮 LLM 往返
-    char_thread = threading.Thread(target=_extract_character_states, daemon=True)
-    arc_thread = threading.Thread(target=_extract_arc_progress, daemon=True)
-    rel_thread = threading.Thread(target=_extract_relationship_states, daemon=True)
-    char_thread.start()
-    arc_thread.start()
-    rel_thread.start()
-    char_thread.join()
-    arc_thread.join()
-    rel_thread.join()
+def complete_chapter(chapter: int) -> bool:
+    """两条串行入口共用；大纲返修和已有终稿的重审都在副本中完成。"""
+    global CONFIG
+    project, config = NOVELS_DIR, CONFIG
+    blocked = chapter_state.first_pending(project, chapter)
+    if blocked:
+        log(f"[Coordinator] 第{blocked}章尚有候选或待补抽状态，请从该章继续")
+        return False
+    try:
+        if not revision.pending_path(project, chapter).exists():
+            if not _final_file(chapter).exists():
+                return _complete_manuscript(chapter)
+            if draft_gate_module.final_ready(_runtime(), chapter):
+                return _complete_manuscript(chapter, ready=True)
+        expected = revision.fingerprint(project, chapter)
+        pending = revision.load_pending(project, chapter)
+        with TemporaryDirectory(prefix="revision-", dir=project / "reports") as tmp:
+            stage = Path(tmp)
+            revision.prepare(project, stage, chapter, pending)
+            try:
+                # 主控与后台 lane 都只允许一个串行正文 worker。子程序只接收副本路径。
+                init_project(stage)
+                CONFIG = config
+                passed = _outline_gate_passed(chapter) and _complete_manuscript(chapter)
+                passed = passed and draft_gate_module.final_ready(_runtime(), chapter)
+            finally:
+                init_project(project)
+                CONFIG = config
+            if not passed:
+                log(f"[Coordinator] 第{chapter}章候选未通过，保留原稿及待修记录")
+                return False
+            revision.publish(project, stage, chapter, expected)
+            outline_gate_module.build_ledgers(project)
+            log(f"[Coordinator] 第{chapter}章候选已发布，原版本保存在 reports/revisions")
+            return True
+    except Exception as exc:
+        log(f"[Coordinator] 第{chapter}章未完成：{type(exc).__name__} {exc}")
+        return False
 
 
 def _final_ai_flavor_check(chapter: int) -> bool:
@@ -1069,7 +1007,7 @@ def _ending_integrity_check(final_chapter: int) -> None:
         for issue in issues:
             log(f"  {issue}")
     else:
-        log("[Coordinator] ✅ 结尾收束检查通过：主线收束、伏笔回收、弧线到位")
+        log("[Coordinator] 伏笔与弧线检查未发现异常；主线收束由整书终审判断")
 
 
 def run_serial_quality_workflow(start: int, end: int, outline_lookahead: int | None = None) -> bool:
@@ -1080,6 +1018,10 @@ def run_serial_quality_workflow(start: int, end: int, outline_lookahead: int | N
         int(CONFIG.get("coordinator", {}).get("outline_overlap_repair_passes", 1) or 1),
     )
 
+    blocked = chapter_state.first_pending(NOVELS_DIR, start)
+    if blocked:
+        log(f"[Coordinator] 请从尚未完成的第{blocked}章开始")
+        return False
     for chapter in range(start, end + 1):
         log("=" * 60)
         log(f"[Coordinator] 单章质量门开始: 第{chapter}章")
@@ -1089,11 +1031,11 @@ def run_serial_quality_workflow(start: int, end: int, outline_lookahead: int | N
             failed_report_chapter = failed_chapter or chapter
             for repair_pass in range(1, overlap_repair_passes + 1):
                 report = _load_outline_failure_report(failed_report_chapter)
-                overlap_chapter = _repair_later_overlap(failed_report_chapter, report)
+                overlap_chapter = _repair_later_overlap(failed_report_chapter, report, end)
                 if overlap_chapter is None:
                     break
                 log(
-                    f"[Coordinator] 重新校验第{chapter}章前，先让后章第{overlap_chapter}章让位 "
+                    f"[Coordinator] 重新校验第{chapter}章前，已补齐相关第{overlap_chapter}章 "
                     f"({repair_pass}/{overlap_repair_passes})"
                 )
                 ok, failed_chapter = ensure_outline_lookahead(chapter, end, outline_lookahead)
@@ -1104,21 +1046,21 @@ def run_serial_quality_workflow(start: int, end: int, outline_lookahead: int | N
                 report = _load_outline_failure_report(failed_report_chapter)
                 _push_gate_failure(failed_report_chapter, "大纲初审", report)
                 return False
-        if not process_draft_gate(chapter):
+        if not complete_chapter(chapter):
             return False
 
-        if not _final_ai_flavor_check(chapter):
-            return False
-        _extract_post_chapter_states(chapter)
+        if start == 1 and end == CONFIG["total_chapters"]:
+            # 前面的章已经依次核验。每章仅推进游标，完整状态表在首尾对账。
+            progress = load_progress()
+            for field in ("last_generated_chapter", "last_reviewed_chapter", "last_final_chapter"):
+                progress[field] = chapter
+            progress["last_outline_reviewed_chapter"] = min(end, chapter + max(1, outline_lookahead) - 1)
+            progress["failed_chapters"] = []
+            progress.pop("rewrite_queue", None)
+            progress.pop("outline_rewrite_queue", None)
+            save_progress(progress)
 
-        progress = refresh_progress_from_status()
-        progress["failed_chapters"] = []
-        progress.pop("rewrite_queue", None)
-        progress.pop("outline_rewrite_queue", None)
-        save_progress(progress)
-
-    # G16: 全书最后一章完成后，执行结尾收束检查（防烂尾）
-    if end >= CONFIG.get("total_chapters", 9999):
+    if start == 1 and end == CONFIG["total_chapters"]:
         _ending_integrity_check(end)
 
     return True
@@ -1170,36 +1112,13 @@ def run_story_flow_audit_report(start: int, end: int) -> bool:
     log("[Coordinator] story_flow_audit 已生成 reports/story_flow_audit.json")
     return True
 
-def _book_review_report() -> dict:
-    """读取整本终审最终报告，不存在或未完成返回 {}。"""
-    final_path = report_path(NOVELS_DIR, "book_review") / "final_book_review.json"
-    if not final_path.exists():
-        return {}
-    try:
-        return _load_json_file(final_path)
-    except Exception as exc:
-        return {}
-
 def book_review_gate_passed() -> bool:
-    """整本终审门禁：final_book_review.score >= book_reviewer.min_score 且 verdict 非 需重写。"""
+    """仅接受与当前全书和各级审查结果一致的明确发布结论。"""
     cfg = CONFIG.get("book_reviewer", {})
     if not cfg.get("enabled", True):
         return True
-    report = _book_review_report()
-    if not report or report.get("status") != "completed":
-        return False
-    score = report.get("score")
-    if score is None:
-        return False
-    try:
-        score = float(score)
-    except (TypeError, ValueError):
-        return False
-    min_score = float(cfg.get("min_score", 8.5))
-    verdict = str(report.get("verdict", "")).strip()
-    if verdict in {"需重写", "reject", "rejected"}:
-        return False
-    return score >= min_score
+    report = book_reviewer.current_publication_review(NOVELS_DIR, CONFIG)
+    return book_reviewer.publication_approved(report, CONFIG)
 
 
 def _book_repair_resume_end(chapters: list[int], requested_end: int | None = None) -> int | None:
@@ -1251,7 +1170,7 @@ def _write_book_repair_manifest(
             "chapter": chapter,
             "repair_types": repair_types,
             "feedback_files": feedback_files,
-            "cleared_artifacts": [
+            "preserved_artifacts": [
                 str(NOVELS_DIR / "chapters" / "draft" / f"chapter_{chapter:04d}.txt"),
                 str(NOVELS_DIR / "chapters" / "review" / f"chapter_{chapter:04d}_review.json"),
                 str(NOVELS_DIR / "chapters" / "final" / f"chapter_{chapter:04d}.txt"),
@@ -1269,7 +1188,7 @@ def _write_book_repair_manifest(
             ],
             "post_resume_checks": [
                 "outline_review.design_gates.repair_feedback_closed 必须通过",
-                "review.local_analysis.human_warmth_detection.passed 不得为 false",
+                "烟火气检测仅供比较，不作为通过条件",
                 "relationship_states 应记录修复后的关系欠账、照料、误会或承诺变化",
                 "重新运行 book_reviewer 后不应再出现同一关系线或同一 human_warmth_streak 目标",
             ],
@@ -1300,7 +1219,7 @@ def _write_book_repair_manifest(
         "repair_records": [_chapter_repair_record(chapter) for chapter in targets],
         "next_action": (
             "断点续跑 coordinator；目标章节的大纲已按终审反馈重过门，"
-            "对应 draft/review/final 与派生状态已清理，将从最早目标章按受限范围重新生成正文。"
+            "旧稿与派生状态已保留，候选全部通过后逐章替换。"
         ),
         "post_resume_verification": {
             "command": f'python "scripts/pipeline/coordinator.py" --project "{NOVELS_DIR}" --start {resume_from} --end {resume_to}',
@@ -1583,8 +1502,8 @@ def _verify_book_repair_manifest(report: dict) -> None:
             issues.append("final 未重新生成或未通过质量门")
         if not status or not status.review_ok or (status.review_score is not None and status.review_score < reviewer_min):
             issues.append("review 未达到正文质量门槛")
-        if isinstance(human_warmth, dict) and human_warmth.get("passed") is False:
-            issues.append("human_warmth_detection 仍未通过")
+        if revision.pending_path(NOVELS_DIR, chapter).exists() or chapter_state.marker(NOVELS_DIR, chapter).exists():
+            issues.append("候选返修或状态抽取未完成")
         if not relationship_state.exists():
             issues.append("relationship_states 未重新生成")
         chapter_verified = not issues
@@ -1620,7 +1539,7 @@ def _verify_book_repair_manifest(report: dict) -> None:
         book_score = float(report.get("score"))
     except (TypeError, ValueError):
         book_score = 0.0
-    book_verified = book_score >= min_book_score and str(report.get("verdict", "")).strip() not in {"需重写", "reject", "rejected"}
+    book_verified = book_review_gate_passed()
     verified = verified and book_verified
     baseline = manifest.get("repair_baseline") if isinstance(manifest.get("repair_baseline"), dict) else {}
     before_scan = baseline.get("human_warmth_streaks", {}) if isinstance(baseline, dict) else {}
@@ -1848,7 +1767,6 @@ def _retry_verification_feedback(
                 log(f"[Coordinator] 第{chapter}章应用验证失败反馈后仍未通过大纲门")
                 outline_ok = False
                 break
-            _drop_text_artifacts(chapter, reason="整本终审复核失败反馈已回灌大纲，需重写正文")
         if not outline_ok:
             _record_verification_retry_attempt(
                 cycle=cycle,
@@ -1874,7 +1792,8 @@ def _retry_verification_feedback(
                 review_passed=None,
             )
             return False
-        review_passed = process_book_review_gate(push_on_failure=True, force=True)
+        ready_repairs: list[Path] = []
+        review_passed = process_book_review_gate(push_on_failure=True, force=True, ready_repairs=ready_repairs)
         _record_verification_retry_attempt(
             cycle=cycle,
             chapters=chapters,
@@ -1887,6 +1806,8 @@ def _retry_verification_feedback(
             refresh_progress_from_status(progress)
             log("[Coordinator] 验证失败反馈自动重试后已通过整本终审")
             return True
+        if not ready_repairs:
+            return False
     return False
 
 
@@ -1928,7 +1849,8 @@ def _auto_resume_book_review_repair(
                 review_passed=None,
             )
             return False
-        review_passed = process_book_review_gate(push_on_failure=True, force=True)
+        ready_repairs: list[Path] = []
+        review_passed = process_book_review_gate(push_on_failure=True, force=True, ready_repairs=ready_repairs)
         _record_book_auto_resume_attempt(
             cycle=cycle,
             resume_from=resume_from,
@@ -1940,6 +1862,8 @@ def _auto_resume_book_review_repair(
             refresh_progress_from_status(progress)
             log("[Coordinator] 终审修复自动续跑后已通过整本终审")
             return True
+        if not ready_repairs:
+            return False
         if _retry_verification_feedback(
             end_chapter=end_chapter,
             outline_lookahead=outline_lookahead,
@@ -1980,11 +1904,14 @@ def run_book_review(force: bool = False) -> int:
     notify_stage("整本终审", "完成" if rc == 0 else "异常", error="" if rc == 0 else f"退出码 {rc}")
     return rc
 
-def process_book_review_gate(*, push_on_failure: bool = True, force: bool = False) -> bool:
+def process_book_review_gate(*, push_on_failure: bool = True, force: bool = False,
+                             ready_repairs: list[Path] | None = None) -> bool:
     """整本终审门禁：跑终审，未达 min_score 则阻断流程并告警。
 
     返回 True 表示通过（或门禁关闭），False 表示阻断。
     """
+    if ready_repairs is not None:
+        ready_repairs.clear()
     cfg = CONFIG.get("book_reviewer", {})
     if not cfg.get("enabled", True):
         return True
@@ -1994,34 +1921,40 @@ def process_book_review_gate(*, push_on_failure: bool = True, force: bool = Fals
         if push_on_failure:
             _push_error(config=CONFIG, title=get_book_title(), error="整本终审子进程异常退出")
         return False
-    if book_review_gate_passed():
-        report = _book_review_report()
+    report = book_reviewer.current_publication_review(NOVELS_DIR, CONFIG)
+    if not report:
+        message = "整本终审缺少完整有效的当前报告，停止发布和自动修复"
+        log(f"[ERROR] {message}")
+        if push_on_failure:
+            _push_error(config=CONFIG, title=get_book_title(), error=message)
+        return False
+    if book_reviewer.publication_approved(report, CONFIG):
         log(f"[Coordinator] 整本终审门禁通过，终审分 {report.get('score')}")
         _verify_book_repair_manifest(report)
         return True
-    report = _book_review_report()
     score = report.get("score")
     min_score = float(cfg.get("min_score", 8.5))
     verdict = report.get("verdict", "")
     message = (
-        f"整本终审未达 {min_score} 分（实际 {score}，结论 {verdict}）。"
+        f"整本终审未通过（门槛 {min_score} 分，实际 {score}，结论 {verdict}，"
+        f"严重问题 {len(report['blocking_issues'])} 项）。"
         f"主要扣分维度见 reports/book_review/final_book_review.md"
     )
     repaired_relationship_chapters: list[int] = []
-    if cfg.get("repair_relationship_targets_on_failure", True):
+    if cfg.get("repair_relationship_targets_on_failure", False):
         repaired_relationship_chapters = repair_book_relationship_targets(round_no=1)
         if repaired_relationship_chapters:
             message += (
-                " 已将关系线修复目标回灌到大纲门并清理对应正文产物，"
-                f"目标章节: {repaired_relationship_chapters}。请断点续跑以重写这些章节。"
+                f" 关系线修复目标章节 {repaired_relationship_chapters} 已生成待验收候选大纲，"
+                "原稿仍保留，续跑时将生成并验证候选正文。"
             )
     repaired_human_warmth_chapters: list[int] = []
-    if cfg.get("repair_human_warmth_streaks_on_failure", True):
+    if cfg.get("repair_human_warmth_streaks_on_failure", False):
         repaired_human_warmth_chapters = repair_book_human_warmth_streaks(round_no=1)
         if repaired_human_warmth_chapters:
             message += (
-                " 已将烟火气连续性问题回灌到大纲门并清理对应正文产物，"
-                f"目标章节: {repaired_human_warmth_chapters}。请断点续跑以重写这些章节。"
+                f" 烟火气修复目标章节 {repaired_human_warmth_chapters} 已生成待验收候选大纲，"
+                "原稿仍保留，续跑时将生成并验证候选正文。"
             )
     manifest = _write_book_repair_manifest(
         report,
@@ -2029,6 +1962,8 @@ def process_book_review_gate(*, push_on_failure: bool = True, force: bool = Fals
         human_warmth_chapters=repaired_human_warmth_chapters,
     )
     if manifest:
+        if ready_repairs is not None:
+            ready_repairs.append(manifest)
         message += f" 修复清单: {manifest.relative_to(NOVELS_DIR)}"
     log(f"[ERROR] {message}")
     if push_on_failure:
@@ -2108,6 +2043,11 @@ def main():
         parser.error("--draft-rounds 不能为负数")
     if args.draft_rounds:
         CONFIG["coordinator"]["draft_analysis_rounds"] = args.draft_rounds
+    total = int(CONFIG["total_chapters"])
+    end_chapter = args.end or total
+    if not 1 <= args.start <= end_chapter <= total:
+        parser.error(f"章节范围必须满足 1 <= start <= end <= {total}")
+    partial = args.start != 1 or end_chapter != total
 
     print("=" * 70)
     print("  小说Agent系统 - Coordinator")
@@ -2119,40 +2059,35 @@ def main():
     REVIEWS_DIR.mkdir(parents=True, exist_ok=True)
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
-    push_interval = int(CONFIG["coordinator"].get("push_interval_seconds", 120))
-    ensure_wechat_pusher_process(push_interval)
-    ensure_gate_watchdog_processes()
-
-    progress = refresh_progress_from_status()
-    log(f"[Coordinator] 当前进度: 大纲审 {progress.get('last_outline_reviewed_chapter', 0)} 章，已生成 {progress['last_generated_chapter']} 章，已审查 {progress['last_reviewed_chapter']} 章")
+    progress = {}
+    if not partial:
+        push_interval = int(CONFIG["coordinator"].get("push_interval_seconds", 120))
+        ensure_wechat_pusher_process(push_interval)
+        ensure_gate_watchdog_processes()
+        progress = refresh_progress_from_status()
+        log(f"[Coordinator] 当前进度: 大纲审 {progress.get('last_outline_reviewed_chapter', 0)} 章，已生成 {progress['last_generated_chapter']} 章，已审查 {progress['last_reviewed_chapter']} 章")
 
     if args.batch_size:
         log("[Coordinator] 当前使用单章质量门主流程，--batch-size 仅保留兼容，不会改变章节推进方式")
-    end_chapter = args.end or CONFIG["total_chapters"]
-
     if not args.skip_planner:
         log("[Coordinator] 启动Planner生成或校验世界观、角色档案...")
         if run_planner() != 0:
             log("[ERROR] Planner生成或契约校验失败，请检查日志")
             return 1
         progress["planner_done"] = True
-        save_progress(progress)
     elif check_base_files_exist():
         log("[Coordinator] 已显式跳过Planner，使用现有世界观和角色档案")
         progress["planner_done"] = True
-        save_progress(progress)
     else:
         progress["planner_done"] = False
+    if not partial:
         save_progress(progress)
+    if not progress["planner_done"]:
         log("[ERROR] 已跳过Planner，但 world.json 或 characters.json 不存在")
         return 1
 
-    if not progress["planner_done"]:
-        log("[ERROR] Planner未完成且跳过标志未设置")
-        return 1
-
     media_cfg = CONFIG.get("media", {})
-    if media_cfg.get("enabled", True) and media_cfg.get("generate_after_planner", True):
+    if not partial and media_cfg.get("enabled", True) and media_cfg.get("generate_after_planner", True):
         if not media_prompts_ready() and not args.skip_planner:
             log("[Coordinator] 检测到媒体提示词缺失，重新运行Planner补齐 media_prompts...")
             if run_planner("--with-media-prompts") != 0:
@@ -2170,6 +2105,20 @@ def main():
 
     log(f"[Coordinator] 单章质量门范围: 第{args.start}-{end_chapter}章；大纲提前窗口: {outline_lookahead}章")
     ok = run_serial_quality_workflow(args.start, end_chapter, outline_lookahead)
+    if partial:
+        folder = report_path(NOVELS_DIR, f"book_review_{args.start:04d}_{end_chapter:04d}")
+        scan = book_reviewer.local_full_scan(
+            NOVELS_DIR, end_chapter, review_quality_settings(CONFIG)["review_min_score"], start_ch=args.start
+        )
+        atomic_write_json(folder / "local_full_scan.json", scan)
+        ready = ok and book_reviewer.local_scan_ready(scan, args.start, end_chapter)
+        atomic_write_json(folder / "summary_report.json", {
+            "range": scan["range"], "status": "completed" if ready else "incomplete",
+            "total_chapters": scan["final_ok_count"], "target_chapters": scan["total_chapters"],
+            "total_words": scan["total_words"], "severity_counts": scan["severity_counts"],
+        })
+        log(f"[Coordinator] 范围验证{'通过' if ready else '未通过'}，仅生成范围报告：{folder}")
+        return 0 if ready else 1
     if not ok:
         refresh_progress_from_status(progress)
         log("[Coordinator] 单章质量门失败，流程已停止")
@@ -2177,11 +2126,13 @@ def main():
 
     # G15: 整本终审门禁——全书正文完成后做分层终审（segment→volume→final），
     # 未达 book_reviewer.min_score 则阻断，整本结构缺陷在生成时即可见。
+    book_cfg = CONFIG.get("book_reviewer", {})
     if not args.skip_book_review:
-        book_cfg = CONFIG.get("book_reviewer", {})
         if book_cfg.get("enabled", True) and book_cfg.get("required_on_finish", True):
-            if not process_book_review_gate(push_on_failure=True, force=args.force_book_review):
-                if not _auto_resume_book_review_repair(
+            ready_repairs: list[Path] = []
+            if not process_book_review_gate(push_on_failure=True, force=args.force_book_review,
+                                            ready_repairs=ready_repairs):
+                if not ready_repairs or not _auto_resume_book_review_repair(
                     end_chapter=end_chapter,
                     outline_lookahead=outline_lookahead,
                     progress=progress,
@@ -2192,24 +2143,26 @@ def main():
                     refresh_progress_from_status(progress)
                     log("[Coordinator] 整本终审门禁未通过，流程已停止")
                     return 1
-            # 终审通过后强制刷新一次，确保进度与终审结果一致
-            if args.force_book_review:
-                refresh_progress_from_status(progress)
-
     report = generate_summary_report()
     run_story_flow_audit_report(args.start, end_chapter)
-    log("=" * 60)
-    log("[Coordinator] 全部任务完成")
-    log(f"[Coordinator] 总进度: {report['total_chapters']}/{CONFIG['total_chapters']} 章")
-    log(f"[Coordinator] 总字数: {report['total_words']:,} 字")
-    log("=" * 60)
-
-    title = get_book_title()
-    # 用实际扫描的 draft/review/final 数（不能都用 total_chapters）
-    statuses = scan_chapter_status(NOVELS_DIR, 1, CONFIG["total_chapters"])
+    # 核对终审完成后是否又发生了正文、审稿、待验收状态或全书报告变更。
+    statuses = scan_chapter_status(NOVELS_DIR, 1, total, use_cache=False)
+    progress = refresh_progress_from_status(statuses=statuses)
     actual_draft = sum(1 for s in statuses.values() if s.draft_exists)
     actual_review = sum(1 for s in statuses.values() if s.review_exists)
     actual_final = sum(1 for s in statuses.values() if s.final_ok)
+    if (report["total_chapters"] != total or progress["last_final_chapter"] != total
+            or progress["last_outline_reviewed_chapter"] != total):
+        log("[Coordinator] 尚有未就绪章节，停止完成通知")
+        return 1
+    if args.skip_book_review:
+        log("[Coordinator] 调试模式跳过整本终审，不发送全书完成通知")
+        return 0
+    if book_cfg.get("required_on_finish", True) and not book_review_gate_passed():
+        log("[Coordinator] 审查依据已变化或章节尚未就绪，停止完成通知")
+        return 1
+    title = get_book_title()
+    log(f"[Coordinator] 全部任务完成：{actual_final}/{total} 章，{report['total_words']:,} 字")
     _push_task_complete(
         config=CONFIG,
         title=title,

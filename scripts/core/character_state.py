@@ -17,7 +17,7 @@ TOOLS_ROOT = Path(__file__).resolve().parent.parent
 if str(TOOLS_ROOT) not in sys.path:
     sys.path.insert(0, str(TOOLS_ROOT))
 
-from core.json_repair import fix_inner_quotes, fix_truncated_json
+from core.json_repair import fix_inner_quotes
 from core.llm_client import LLMError, call_llm
 from core.workflow_state import atomic_write_json
 
@@ -45,13 +45,72 @@ def load_state(project: Path, chapter: int) -> dict:
         return empty_states()
 
 
+def character_index(meta: dict) -> tuple[dict, dict]:
+    """档案名是兼容旧快照的稳定键；重名别称不能跨人合并。"""
+    profiles, names = {}, {}
+
+    def visit(value):
+        if isinstance(value, list):
+            for child in value:
+                visit(child)
+        elif isinstance(value, dict):
+            name = str(value.get("name") or "").strip()
+            if name:
+                profiles.setdefault(name, value)
+                aliases = value.get("aliases") or []
+                for alias in [value.get("id"), value.get("character_id"), *(aliases if isinstance(aliases, list) else [aliases])]:
+                    if alias:
+                        names.setdefault(str(alias).strip(), set()).add(name)
+            for child in value.values():
+                visit(child)
+
+    visit(meta)
+    canonical = {key: next(iter(values)) for key, values in names.items() if len(values) == 1}
+    canonical.update({name: name for name in profiles})
+    return profiles, canonical
+
+
+def _merge_states(previous: dict, changes: dict, chapter: int, aliases: dict, text: str = "") -> dict:
+    merged = {}
+    for source, entries in ((previous.get("chapter", 0), previous["characters"]), (chapter, changes)):
+        for name, facts in entries.items():
+            if not isinstance(facts, dict):
+                continue
+            key = aliases.get(name, name)
+            state = merged.setdefault(key, {})
+            trace = state.setdefault("sources", {})
+            evidence = facts.get("evidence", "")
+            if not isinstance(evidence, str) or not evidence.strip() or evidence not in text:
+                evidence = ""
+            for field, value in facts.items():
+                if field in ("sources", "source_chapter", "evidence") or not value:
+                    continue
+                if field == "status" and state.get("status") in ("死亡", "已死") and value in ("在场", "离场"):
+                    continue  # 回忆、被提及或离场不能复活人物。
+                if field == "knows" and state.get(field):
+                    old = state[field] if isinstance(state[field], list) else [state[field]]
+                    new = value if isinstance(value, list) else [value]
+                    value = old + [fact for fact in new if fact not in old]
+                state[field] = value
+                trace[field] = facts.get("sources", {}).get(field, {"chapter": source, "evidence": evidence})
+            state["source_chapter"] = facts.get("source_chapter", source)
+    return {"chapter": chapter, "characters": merged, "cumulative": True}
+
+
 def latest_state_before(project: Path, chapter: int) -> dict:
-    """返回第 chapter 章之前最近的角色状态快照（用于注入 writer）。"""
+    """新版快照是累计状态；兼容只有当章出场角色的旧快照。"""
+    history = []
     for ch in range(chapter - 1, 0, -1):
         st = load_state(project, ch)
+        if st.get("cumulative"):
+            break
         if st.get("characters"):
-            return st
-    return empty_states()
+            history.append((ch, st["characters"]))
+    else:
+        st = empty_states()
+    for ch, changes in reversed(history):
+        st = _merge_states(st, changes, ch, {})
+    return st
 
 
 def format_state_for_prompt(states: dict) -> str:
@@ -67,6 +126,8 @@ def format_state_for_prompt(states: dict) -> str:
             if val:
                 label = {"status": "状态", "location": "位置", "injury": "伤势",
                          "relationship": "关系", "knows": "已知信息", "note": "备注"}[field]
+                if isinstance(val, list):
+                    val = "；".join(str(fact) for fact in val[-8:])
                 parts.append(f"{label}:{val}")
         if parts:
             lines.append(f"- {name}：" + "；".join(parts))
@@ -78,25 +139,21 @@ def extract_character_states(project: Path, config: dict, chapter: int,
                              text: str, characters_meta: dict | None = None) -> dict:
     """从一章正文抽取角色状态快照。用 LLM，返回 {chapter, characters}。"""
     chars_meta = characters_meta or {}
-    known_names = []
-    if isinstance(chars_meta.get("characters"), list):
-        known_names = [c.get("name", "") for c in chars_meta["characters"] if isinstance(c, dict)]
-    elif isinstance(chars_meta.get("protagonist"), dict):
-        known_names.append(chars_meta["protagonist"].get("name", ""))
-
+    profiles, aliases = character_index(chars_meta)
+    known_names = list(profiles)
     names_hint = "、".join(n for n in known_names if n) or "（自动识别文中出现的角色）"
     prompt = f"""分析以下小说第{chapter}章正文，提取【本章结束时】所有重要角色的当前状态。
-只提取本章确实出现的角色。对每个角色给出：status(生死/在场状态)、location(位置)、injury(伤势，无则留空)、relationship(与主角关系或关键关系变化)、knows(本章新掌握的关键信息)、note(其他影响后续的重要状态)。
+只提取本章确实出现的角色，使用档案名。未变化或不明的字段留空；伤愈等明确变化写清结果。knows 只记本人获知的信息，evidence 摘录正文原句。对每个角色给出：status(生死/在场状态)、location(位置)、injury(伤势，无则留空)、relationship(与主角关系或关键关系变化)、knows(本章新掌握的关键信息)、note(其他影响后续的重要状态)。
 
 已知主要角色：{names_hint}
 
 只输出紧凑JSON，不要Markdown：
 {{"characters": {{
-  "角色名": {{"status": "活着/垂死/死亡/失踪/在场/离场", "location": "当前位置", "injury": "伤势描述或空", "relationship": "关系描述", "knows": "本章新知道的关键信息", "note": "其他重要状态"}}
+  "角色名": {{"status": "活着/垂死/死亡/失踪/在场/离场", "location": "当前位置", "injury": "伤势描述或空", "relationship": "关系描述", "knows": "本章新知道的关键信息", "note": "其他重要状态", "evidence": "原句"}}
 }}}}
 
 第{chapter}章正文：
-{text[:6000]}"""
+{text}"""
     cfg = config.get("character_state", {})
     try:
         raw = call_llm(
@@ -116,10 +173,21 @@ def extract_character_states(project: Path, config: dict, chapter: int,
         return {"chapter": chapter, "characters": {}, "error": str(exc)}
 
     parsed = _parse_json(raw)
-    chars = parsed.get("characters", parsed) if isinstance(parsed, dict) else {}
-    if not isinstance(chars, dict):
-        chars = {}
-    result = {"chapter": chapter, "characters": chars}
+    chars = parsed.get("characters")
+    if not isinstance(chars, dict) or any(not name.strip() or not isinstance(v, dict) or not v
+                                          for name, v in chars.items()):
+        return {"chapter": chapter, "error": "缺少有效的 characters"}
+    changes = {name.strip(): {k: v for k, v in facts.items() if k in
+               ("status", "location", "injury", "relationship", "knows", "note", "evidence")}
+               for name, facts in chars.items()}
+    for facts in changes.values():
+        if not facts.keys() - {"evidence"} or any(
+            not isinstance(value, str) and not (
+                field == "knows" and isinstance(value, list) and all(isinstance(v, str) for v in value)
+            ) for field, value in facts.items() if value is not None
+        ):
+            return {"chapter": chapter, "error": "角色状态字段无效"}
+    result = _merge_states(latest_state_before(project, chapter), changes, chapter, aliases, text)
     state_dir(project).mkdir(parents=True, exist_ok=True)
     atomic_write_json(state_file(project, chapter), result)
     return result
@@ -131,7 +199,7 @@ def _parse_json(raw: str) -> dict:
         text = text.split("```json", 1)[1].split("```", 1)[0].strip()
     elif "```" in text:
         text = text.split("```", 1)[1].split("```", 1)[0].strip()
-    for cand in (text, fix_inner_quotes(text), fix_truncated_json(text)):
+    for cand in (text, fix_inner_quotes(text)):
         try:
             data = json.loads(cand)
             if isinstance(data, dict):

@@ -30,8 +30,9 @@ from core.novel_config import (
     resolve_project_dir,
 )
 from core.workflow_state import load_outline_chapter, review_dir
-from core.workflow_state import FORBIDDEN_PHRASES, VALID_ENDINGS, is_valid_chapter_text, read_text_length
-from core.review_quality import review_quality_settings
+from core.workflow_state import is_valid_chapter_text, read_text_length
+from core.review_quality import review_quality_settings, review_matches_text, review_min_score_for_chapter
+from core.character_state import character_index
 from core.edit_diff import (
     EditApplyError,
     apply_reviewed_edits,
@@ -133,13 +134,20 @@ def _character_brief(item: dict) -> str:
     if not name:
         return ""
     fields = []
+    voice = item.get("language_fingerprint")
+    if isinstance(voice, dict):
+        for key, label in (("speaking_style", "说话习惯"), ("tone", "语气"), ("signature_words", "惯用词（可选）")):
+            value = voice.get(key)
+            if isinstance(value, list):
+                value = "、".join(map(str, value[:3]))
+            if value:
+                fields.append(f"{label}:{str(value)[:72]}")
     for key in (
         "identity",
         "occupation",
         "role",
         "description",
         "motivation",
-        "character_arc",
         "relationship_with_protagonist",
         "life_profile",
     ):
@@ -154,27 +162,25 @@ def _character_brief(item: dict) -> str:
     return f"{name}：{'；'.join(fields)[:360]}" if fields else name
 
 
-def _collect_character_briefs(value, *, limit: int = 10) -> list[str]:
-    result: list[str] = []
-    seen: set[str] = set()
-
-    def walk(item) -> None:
-        if len(result) >= limit:
-            return
-        if isinstance(item, dict):
-            brief = _character_brief(item)
-            name = str(item.get("name", "")).strip()
-            if brief and name and name not in seen:
-                seen.add(name)
-                result.append(brief)
-            for child in item.values():
-                walk(child)
-        elif isinstance(item, list):
-            for child in item:
-                walk(child)
-
-    walk(value)
+def _cast_names(involved, aliases: dict) -> list[str]:
+    if isinstance(involved, str):
+        involved = re.split(r"[,，、；;\s]+", involved)
+    result = []
+    for entry in involved or []:
+        if isinstance(entry, dict):
+            entry = entry.get("name") or entry.get("character_id") or entry.get("id")
+        name = str(entry or "").strip()
+        name = aliases.get(name, name)
+        if name and name not in result:
+            result.append(name)
     return result
+
+
+def _collect_character_briefs(value, *, limit: int = 10, involved=None) -> list[str]:
+    profiles, aliases = character_index(value)
+    cast = _cast_names(involved, aliases)
+    names = cast or list(profiles)[:limit]
+    return [_character_brief(profiles[name]) for name in names if name in profiles]
 
 
 def normalize_outline_text(value: Any) -> Any:
@@ -257,26 +263,13 @@ def _load_feedback_as_review(feedback_file: Path, chapter_number: int) -> dict:
     analysis = item.get("failure_analysis", {})
     max_repair_tasks = review_quality_settings(CONFIG)["max_repair_tasks"]
     selected: dict = {}
-    candidates: list[tuple[int, float, dict]] = []
-    if isinstance(reviews, list):
-        for index, review in enumerate(reviews):
-            if not isinstance(review, dict):
-                continue
-            status = str(review.get("status", "")).strip().lower()
-            if status and status != "completed":
-                continue
-            try:
-                score = float(review.get("overall_score"))
-            except (TypeError, ValueError):
-                continue
-            candidates.append((index, score, review))
-    if candidates:
-        # 反馈必须以最近一次有效审稿为准，不能被早期偶然高分掩盖。
-        selected = candidates[-1][2]
-    elif isinstance(reviews, list):
-        selected = next((review for review in reversed(reviews) if isinstance(review, dict)), {})
-    if not isinstance(analysis, dict):
-        analysis = {}
+    if isinstance(reviews, list) and reviews:
+        selected = reviews[-1]
+        if (not isinstance(selected, dict) or selected.get("execution_failed")
+                or selected.get("status") not in (None, "", "completed")):
+            return {"status": "failed", "edits": [], "repair_tasks": [], "suggestions": []}
+    if not isinstance(analysis, dict) or selected.get("content_sha256"):
+        analysis = {}  # 历史汇总不能指挥另一个版本的补丁。
     def unique_items(*values) -> list:
         items: list = []
         for value in values:
@@ -296,6 +289,9 @@ def _load_feedback_as_review(feedback_file: Path, chapter_number: int) -> dict:
         selected.get("weaknesses", []),
     )
 
+    if selected.get("content_sha256"):
+        repair_tasks = unique_items(selected.get("suggestions", []))
+
     return {
         "status": "completed",
         "verdict": "需重写",
@@ -310,6 +306,7 @@ def _load_feedback_as_review(feedback_file: Path, chapter_number: int) -> dict:
         "local_analysis": selected.get("local_analysis", {}),
         "raw_response": selected.get("raw_response", ""),
         "candidate_file": selected.get("candidate_file", ""),
+        "content_sha256": selected.get("content_sha256", ""),
     }
 
 
@@ -444,7 +441,7 @@ def generate_chapter(
                 score = float(score)
             except (TypeError, ValueError):
                 score = 0.0
-            min_review_score = review_quality_settings(CONFIG)["review_min_score"]
+            min_review_score = review_min_score_for_chapter(CONFIG, chapter_number)
             quality_gate = review_data.get("quality_gate")
             quality_gate_passed = isinstance(quality_gate, dict) and quality_gate.get("passed") is True
             if (
@@ -488,12 +485,12 @@ def generate_chapter(
         log(f"[Writer] 第{chapter_number}章大纲不存在")
         return "no_outline"
 
-    prev_summary = normalize_outline_text(load_outline_chapter(NOVELS_DIR, chapter_number - 1)).get("summary", "")
-    next_summary = normalize_outline_text(load_outline_chapter(NOVELS_DIR, chapter_number + 1)).get("summary", "")
-
+    _, aliases = character_index(characters)
+    cast = _cast_names(chapter_outline.get("characters_involved"), aliases)
+    present = set(cast) | {alias for alias, name in aliases.items() if name in cast}
     prev_ending = ""
     if chapter_number > 1:
-        prev_file = CHAPTERS_DIR / f"chapter_{chapter_number-1:04d}.txt"
+        prev_file = NOVELS_DIR / "chapters" / "final" / f"chapter_{chapter_number-1:04d}.txt"
         if prev_file.exists():
             with open(prev_file, "r", encoding="utf-8") as f:
                 content = f.read()
@@ -504,56 +501,46 @@ def generate_chapter(
     try:
         from core.character_state import format_state_for_prompt, latest_state_before
         prev_states = latest_state_before(NOVELS_DIR, chapter_number)
+        if cast:
+            prev_states["characters"] = {name: facts for name, facts in prev_states["characters"].items()
+                                         if name in present}
         character_state_directive = format_state_for_prompt(prev_states)
     except Exception as _cse:
-        log(f"[Writer] 角色状态加载异常（忽略）: {_cse}")
+        log(f"[Writer] 角色状态加载失败: {_cse}")
+        return "failed"
 
     # 人物成长弧线追踪：注入主角当前弧线阶段，确保成长不倒退
     arc_state_directive = ""
     try:
         from core.arc_state import format_arc_for_prompt, latest_arc_before
         prev_arc = latest_arc_before(NOVELS_DIR, chapter_number)
-        arc_state_directive = format_arc_for_prompt(prev_arc)
+        if not cast or prev_arc.get("protagonist") in present:
+            arc_state_directive = format_arc_for_prompt(prev_arc)
     except Exception as _ase:
-        log(f"[Writer] 弧线状态加载异常（忽略）: {_ase}")
+        log(f"[Writer] 弧线状态加载失败: {_ase}")
+        return "failed"
 
     # 关系欠账追踪：注入上一章结束时仍在发酵的人情债、误会、承诺和未说出口的话
     relationship_state_directive = ""
-    relationship_obligation_directive = ""
     try:
         from core.relationship_state import (
             format_relationships_for_prompt,
             latest_relationships_before,
-            relationship_obligation_for_prompt,
         )
         prev_relationships = latest_relationships_before(NOVELS_DIR, chapter_number)
+        if cast:
+            prev_relationships["relationships"] = [
+                rel for rel in prev_relationships["relationships"] if isinstance(rel, dict)
+                and any(name in str(rel.get("pair") or [rel.get("from"), rel.get("to")]) for name in present)
+            ]
         relationship_state_directive = format_relationships_for_prompt(prev_relationships)
-        relationship_obligation_directive = relationship_obligation_for_prompt(prev_relationships)
     except Exception as _rse:
-        log(f"[Writer] 关系欠账加载异常（忽略）: {_rse}")
+        log(f"[Writer] 关系欠账加载失败: {_rse}")
+        return "failed"
 
-    # 伏笔闭环：注入"本章应回收"的前期伏笔，强制在正文兑现 payoff（治伏笔悬空根因）
-    foreshadowing_directive = ""
-    try:
-        from core.foreshadowing_ledger import rebuild_from_outlines, dangling_threads
-        _ledger = rebuild_from_outlines(NOVELS_DIR)
-        _due = [
-            t for t in dangling_threads(_ledger, as_of_chapter=chapter_number)
-            if int(t.get("must_resolve_by", 0) or 0) <= chapter_number
-            and int(t.get("planted_at", 0) or 0) < chapter_number
-        ]
-        if _due:
-            _lines = ["## 【本章必须回收的伏笔】（前期埋下、已到回收点，必须在正文兑现 payoff，不得继续悬空）"]
-            for t in _due[:6]:
-                _setup = str(t.get("setup", "")).strip().replace("\n", " ")[:120]
-                _lines.append(f"- 第{t.get('planted_at')}章埋设：{_setup}")
-            _lines.append(
-                "请在正文自然兑现这些伏笔的 payoff（揭示/呼应/反转），让读者感到「原来如此」且符合前期铺垫；"
-                "若无法在本章全部回收，至少兑现最关键的1-2条，其余明确为后续回收，绝不能无声丢弃。"
-            )
-            foreshadowing_directive = "\n".join(_lines) + "\n"
-    except Exception as _fse:
-        log(f"[Writer] 伏笔台账加载异常（忽略）: {_fse}")
+    # 章纲是本章可见边界；不把未来回收方案或逾期的全书线索强塞进正文。
+    from core.foreshadowing_ledger import writer_directive
+    foreshadowing_directive = writer_directive(chapter_outline.get("foreshadowing"))
 
     if is_rewrite:
         old_file = _feedback_base_text_path(review_data, chapter_number)
@@ -562,6 +549,9 @@ def generate_chapter(
             return "failed"
         with old_file.open("r", encoding="utf-8", newline="") as stream:
             old_content = stream.read()
+        if review_data.get("content_sha256") and not review_matches_text(review_data, old_content):
+            log(f"[Writer] 第{chapter_number}章反馈已过期，保留原稿等待重新审查")
+            return "failed"
         revised = _apply_incremental_edits(
             chapter_number, old_content, review_data, min_words, max_words
         )
@@ -583,7 +573,6 @@ def generate_chapter(
         premise_file = NOVELS_DIR / "premise.txt"
         if premise_file.exists():
             premise_text = premise_file.read_text(encoding="utf-8")[:2000]
-            import re
             m = re.search(r"主角(\S+?)(?:本|是|穿越|重生|携带|得到|拥有|来到|乃|为)", premise_text)
             if m:
                 protagonist_name = m.group(1)
@@ -592,8 +581,8 @@ def generate_chapter(
     power_system = world.get("power_system", {})
     power_system_desc = power_system.get("description", "")[:200]
 
-    key_characters = _collect_character_briefs(characters, limit=10)
-    if not key_characters:
+    key_characters = _collect_character_briefs(characters, involved=cast)
+    if not key_characters and not cast:
         for f in world.get("factions", [])[:3]:
             fname = f.get("name", "")
             fdesc = f.get("description", "")
@@ -610,14 +599,14 @@ def generate_chapter(
         if lang_fp.get("prose_style"):
             parts.append(f"文风基调：{lang_fp['prose_style']}")
         if lang_fp.get("signature_metaphors"):
-            parts.append(f"标志性意象：{'、'.join(lang_fp['signature_metaphors'])}")
+            parts.append(f"可选意象，不必重复：{'、'.join(lang_fp['signature_metaphors'])}")
         if lang_fp.get("forbidden_expressions"):
             parts.append(f"避免表达：{'、'.join(lang_fp['forbidden_expressions'])}")
         if parts:
             lang_fp_text = "## 【语言指纹】（本章必须严格遵循以下文风，不得漂移）\n" + "\n".join(f"- {p}" for p in parts)
 
     system_label = "核心规则/能力体系" if power_system_desc else "核心规则/现实约束"
-    story_context = f"""主角：{protagonist_name}
+    story_context = f"""视角参考：{protagonist_name if not cast or protagonist_name in cast else "本章出场人物"}
 世界观：{world_desc[:200]}
 {system_label}：{power_system_desc[:150] or "按世界观、题材和人物关系推进，不强加修炼或升级体系。"}
 关键势力/角色：
@@ -634,14 +623,16 @@ def generate_chapter(
     # Keep scene facts separate from evaluative beat/imagery checklists.
     writer_outline = {
         key: chapter_outline.get(key)
-        for key in ("title", "summary", "characters_involved", "location", "key_events",
-                    "chapter_goal", "chapter_hook", "story_beat")
+        for key in ("title", "characters_involved", "location", "key_events",
+                    "chapter_goal", "chapter_hook")
         if key in chapter_outline
     }
     writer_outline["scenes"] = [
         {key: scene.get(key, "") for key in ("position", "objective", "conflict")}
         for scene in chapter_outline.get("scenes", []) if isinstance(scene, dict)
     ]
+    if not writer_outline.get("key_events") and not writer_outline["scenes"]:
+        writer_outline["summary"] = chapter_outline.get("summary", "")
     system = f"""你是一位中文小说作者，正在写{genre}小说。
 以人物的具体处境、欲望和行动推进故事，保持本书的语言风格。
 允许快慢、轻重和留白随场景变化，不把每一章都写成高潮。
@@ -653,7 +644,7 @@ def generate_chapter(
 ## 本章事实与计划
 {json.dumps(writer_outline, ensure_ascii=False, indent=2)}
 chapter_hook 表示预定结束状态；保留其中的事实，表达可以自然收束，不需额外制造危机。
-summary 是策划信息，不要将其中的心理结论和未来真相直接讲给读者。
+角色只根据亲历或已知事实行动。口吻随处境变化，无需重复口头禅。
 
 ## 故事背景（角色未知的内容不得泄露到其视角）
 {story_context}
@@ -661,17 +652,12 @@ summary 是策划信息，不要将其中的心理结论和未来真相直接讲
 ## origin 原始参考素材
 {ORIGIN_MATERIALS or '（无）'}
 
-## 前一章摘要与结尾
-{prev_summary}
+## 前一章终稿结尾
 {prev_ending}
 {character_state_directive}
 {arc_state_directive}
 {relationship_state_directive}
-{relationship_obligation_directive}
 {foreshadowing_directive}
-
-## 后续接口（用于承接，不提前揭露）
-{next_summary}
 
 {lang_fp_text}
 {examples_section}
@@ -704,25 +690,7 @@ summary 是策划信息，不要将其中的心理结论和未来真相直接讲
             lines = lines[:-1]
         content = "\n".join(lines).strip()
 
-    # 清理禁用短语
-    for phrase in FORBIDDEN_PHRASES:
-        content = content.replace(phrase, "")
-
-    # 处理截断：如果文本没有以有效标点结尾，移除最后一个不完整的段落/句子
-    if content and not content.endswith(VALID_ENDINGS):
-        # 尝试找到最后一个完整段落结尾
-        paragraphs = content.split("\n\n")
-        if len(paragraphs) > 1 and not paragraphs[-1].strip().endswith(VALID_ENDINGS):
-            content = "\n\n".join(paragraphs[:-1]).strip()
-        # 如果还是不完整，找到最后一个有效标点位置
-        if content and not content.endswith(VALID_ENDINGS):
-            last_valid = max(
-                (content.rfind(end) for end in VALID_ENDINGS if end in content),
-                default=-1,
-            )
-            if last_valid > len(content) * 0.9:  # 只截掉最后不到10%的不完整内容
-                content = content[: last_valid + 1].strip()
-
+    # 不删尾段或拒答词来掩盖截断和污染；保留原文供统一的结构审查定位。
     # 自动压缩：如果超过 max_words，调用压缩 agent
     content = _auto_compress(content, chapter_number, max_words, target_min, chapter_outline)
 
@@ -737,25 +705,6 @@ summary 是策划信息，不要将其中的心理结论和未来真相直接讲
         f.write(content)
 
     log(f"[Writer] 第{chapter_number}章已保存 -> {chapter_file}")
-
-    # 伏笔回收回验：本章大纲声称回收(claimed)的伏笔，正文是否真的兑现。
-    # 通过 bigram 重叠粗判，通过则台账升 resolved，否则降回 planted 并打 unresolved_in_text。
-    # 这是治"大纲写了[收]但正文没写"假回收的关键，纯本地计算不耗 LLM。
-    try:
-        from core.foreshadowing_ledger import load_ledger, save_ledger, verify_resolution_in_text
-        _ledger = load_ledger(NOVELS_DIR)
-        result = verify_resolution_in_text(_ledger, chapter_number, content)
-        if result["changed"]:
-            save_ledger(NOVELS_DIR, _ledger)
-            if result["verified"]:
-                log(f"[Writer] 第{chapter_number}章伏笔回验通过：{result['verified']}")
-            if result["failed"]:
-                log(
-                    f"[Writer] ⚠️ 第{chapter_number}章伏笔回验失败（正文未兑现）：{result['failed']}，"
-                    "台账已降回 planted 并标记 unresolved_in_text"
-                )
-    except Exception as _fre:
-        log(f"[Writer] 伏笔回收回验异常（忽略）: {_fre}")
 
     return "success"
 

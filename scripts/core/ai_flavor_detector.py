@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 
 DEFAULT_LEXICON = Path(__file__).resolve().parent / "ai_flavor_lexicon.json"
+_DIALOGUE = re.compile(r'“[^“”]*”|「[^「」]*」|『[^『』]*』|‘[^‘’]*’|"[^"\n]*"')
 
 AI_HARD_FINGERPRINTS = {
     "short_sentence_fragmentation", "symmetric_anchor_ending",
@@ -40,7 +41,10 @@ def evaluate_ai_gate(result: dict) -> dict:
     ):
         reasons.append("AI检测问题清单无效")
     else:
-        found = sorted({item.get("type") for item in issues if item.get("type") in AI_HARD_FINGERPRINTS})
+        found = sorted({
+            item["type"] for item in issues if item["type"] in AI_HARD_FINGERPRINTS
+            and (item["type"] == "meta_narration" or item.get("advisory_only") is not True)
+        })
         if found:
             reasons.append("本地AI指纹检测未通过：" + "、".join(found))
     if result.get("error"):
@@ -85,11 +89,13 @@ def _detect_parallel(text: str, lex: dict) -> list[dict]:
     issues = []
     for pat in lex.get("parallel_patterns", []):
         try:
-            for m in re.finditer(pat, text):
+            matches = list(re.finditer(pat, text))
+            for m in matches:
                 issues.append({
                     "type": "parallel_sentiment", "severity": "major",
+                    "advisory_only": len(matches) == 1,
                     "evidence": m.group(0)[:60],
-                    "suggestion": "打破排比工整，改为长短句交替 + 具体动作",
+                    "suggestion": "核对同一结构是否无意重复；保留有表达作用的排比。",
                 })
         except re.error:
             continue
@@ -100,11 +106,18 @@ def _detect_summary_ending(text: str, lex: dict) -> list[dict]:
     tail = text[-300:] if len(text) > 300 else text
     issues = []
     for phrase in lex.get("summary_ending_phrases", []):
-        if phrase in tail:
+        if phrase and phrase in tail:
+            # “就这样”“他明白了”等只是语气线索，不足以认定旁白总结。
+            start = tail.rfind(phrase)
+            end = start + len(phrase)
+            stock_ending = (
+                phrase.endswith("才刚刚开始") or phrase in {"未完待续", "他知道，这不会是最后一次"}
+            ) and not tail[end:].strip("。！？.!?… \t\r\n")
             issues.append({
                 "type": "summary_ending", "severity": "major",
-                "evidence": phrase,
-                "suggestion": "章末禁止总结收尾，改为未决的威胁或未说出口的话",
+                "advisory_only": not stock_ending,
+                "evidence": tail[max(0, start - 18):end + 18].strip(),
+                "suggestion": "核对旁白是否复述读者已经知道的结果；仅在重复时删减，保留自然收尾。",
             })
     return issues
 
@@ -121,10 +134,11 @@ def _detect_adjective_pileup(text: str, lex: dict) -> list[dict]:
     return []
 
 
-def _detect_meta(text: str, lex: dict) -> list[dict]:
+def _detect_meta(text: str, narration: str, lex: dict) -> list[dict]:
     issues = []
     for phrase in lex.get("meta_narration", []):
-        if phrase in text:
+        target = narration if phrase in {"总而言之", "综上所述"} else text
+        if phrase in target:
             issues.append({
                 "type": "meta_narration", "severity": "major",
                 "evidence": phrase,
@@ -329,6 +343,7 @@ def _detect_formal_refrain_stagnation(text: str) -> list[dict]:
         issues.append({
             "type": "static_lyrical_scene",
             "severity": "major",
+            "advisory_only": True,
             "evidence": f"静态意象段偏多 {static_like}/{len(paras)}，低行动段 {low_action}/{len(paras)}",
             "suggestion": "把静态意象改成历时事件：目标受阻、人物行动、关系反应、信息变化和不可逆后果",
         })
@@ -501,17 +516,20 @@ def detect_ai_flavor(text: str, project: Path | None = None) -> dict:
     """
     text = str(text or "")
     lex = load_lexicon(project)
+    # 先在全文识别成对引号，避免截取末尾 300 字时丢失起始引号。
+    # 保持偏移与换行；对话中的短句、排比和问答不当作旁白结论。
+    narration = _DIALOGUE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), text)
     issues = (
-        _detect_parallel(text, lex)
-        + _detect_summary_ending(text, lex)
+        _detect_parallel(narration, lex)
+        + _detect_summary_ending(narration, lex)
         + _detect_adjective_pileup(text, lex)
-        + _detect_meta(text, lex)
+        + _detect_meta(text, narration, lex)
         + _detect_telling(text, lex)
-        + _detect_short_sentence_fragmentation(text)
-        + _detect_symmetric_anchor_ending(text)
+        + _detect_short_sentence_fragmentation(narration)
+        + _detect_symmetric_anchor_ending(narration)
         + _detect_abstract_concept_pileup(text)
-        + _detect_formal_refrain_stagnation(text)
-        + _detect_authorial_aside(text)
+        + _detect_formal_refrain_stagnation(narration)
+        + _detect_authorial_aside(narration)
         + _detect_low_variance(text)
         + _detect_simile(text, lex)
         + _detect_micro_expressions(text, lex)
@@ -525,6 +543,8 @@ def detect_ai_flavor(text: str, project: Path | None = None) -> dict:
     # 加权扣分
     penalty = 0.0
     for it in issues:
+        if it.get("advisory_only"):
+            continue
         sev = it.get("severity")
         penalty += {"major": 1.5, "minor": 0.6}.get(sev, 0.5)
     score = max(0.0, min(10.0, 10.0 - penalty))

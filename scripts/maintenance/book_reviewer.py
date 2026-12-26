@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict
 import hashlib
 import json
 import os
@@ -19,16 +18,20 @@ TOOLS_ROOT = Path(__file__).resolve().parents[1]
 if str(TOOLS_ROOT) not in sys.path:
     sys.path.insert(0, str(TOOLS_ROOT))
 
+from core.foreshadowing_ledger import parse_foreshadowing_field, rebuild_from_outlines
 from core.json_repair import fix_inner_quotes, fix_truncated_json
 from core.novel_config import (
     load_config,
     resolve_project_dir,
 )
 from core.review_ai_client import ReviewAIError, call_review_ai
+from core.llm_client import resolve_model, resolve_provider
+from core.review_quality import review_quality_settings
 from core.workflow_state import aggregate_review_scores, analyze_chapter_text, load_quality_rules, scan_chapter_status
 
 
 LOG_LOCK = threading.Lock()
+PROMPT_VERSION = "book-review-v3"
 
 
 def log(project: Path, message: str) -> None:
@@ -95,6 +98,141 @@ def chapter_paths(project: Path, chapter: int) -> dict[str, Path]:
         "review": project / "chapters" / "review" / f"chapter_{chapter:04d}_review.json",
         "final": project / "chapters" / "final" / f"chapter_{chapter:04d}.txt",
     }
+
+
+def _digest(*values: Any) -> str:
+    content = json.dumps(values, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _file_digest(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def _review_settings(config: dict) -> str:
+    # Persist only hashes, never API keys or connection details. Include environment overrides.
+    return _digest(
+        PROMPT_VERSION,
+        {key: config.get(key) for key in (
+            "total_chapters", "llm", "review_ai", "book_reviewer", "quality", "reviewer",
+            "outline_reviewer", "outline_quality_gate",
+        )},
+        resolve_provider(config, "book_reviewer"), resolve_model(config, "book_reviewer"),
+        os.getenv("NOVEL_BOOK_REVIEWER_BASE_URL"), os.getenv("NOVEL_LLM_BASE_URL"),
+    )
+
+
+def _chapter_inputs(project: Path, start: int, end: int) -> str:
+    # The segment prompt uses excerpts; a change in the middle must invalidate it too.
+    return _digest(start, end, [
+        {key: _file_digest(path) for key, path in chapter_paths(project, chapter).items()}
+        | {"pending": _pending_chapter(project, chapter)}
+        for chapter in range(start, end + 1)
+    ])
+
+
+def _pending_chapter(project: Path, chapter: int) -> bool:
+    return any((project / f"reports/{folder}/chapter_{chapter:04d}.json").exists()
+               for folder in ("pending_revisions", "state_pending"))
+
+
+def _book_inputs(project: Path, config: dict, start: int, end: int) -> str:
+    shared = [
+        project / "world.json", project / "ai_flavor_lexicon.json",
+        project / "reports/foreshadowing_ledger.json",
+        project / "reports/outline_reconstruction/ledgers/repetition_blacklist.json",
+    ]
+    return _digest(
+        _review_settings(config), _chapter_inputs(project, start, end),
+        [_file_digest(path) for path in shared],
+        [_file_digest(project / f"chapters/relationship_states/chapter_{ch:04d}.json")
+         for ch in range(start, end + 1)],
+    )
+
+
+def _review_ranges(config: dict, start: int, end: int) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    cfg = config.get("book_reviewer", {})
+    segment_size = max(1, int(cfg.get("segment_size", 10)))
+    volume_size = max(1, int(cfg.get("volume_size", 50)))
+    volumes = [(i, min(end, i + volume_size - 1)) for i in range(start, end + 1, volume_size)]
+    segments = [(i, min(last, i + segment_size - 1))
+                for first, last in volumes for i in range(first, last + 1, segment_size)]
+    return segments, volumes
+
+
+def _completed(result: dict, start: int, end: int, *, final: bool = False) -> bool:
+    score = result.get("score")
+    verdicts = ("通过发布", "修订后发布", "不建议发布") if final else ("通过", "需修订", "严重问题")
+    issues = result.get("issues")
+    return (
+        result.get("status") == "completed" and not result.get("error") and not result.get("repair_applied")
+        and result.get("range") == f"{start}-{end}"
+        and (final or (result.get("start") == start and result.get("end") == end))
+        and type(score) in (float, int) and 0 <= score <= 10
+        and result.get("verdict") in verdicts
+        and isinstance(issues, list) and all(
+            isinstance(issue, dict) and issue.get("severity") in ("critical", "major", "minor")
+            and isinstance(issue.get("chapters"), list)
+            and all(type(ch) is int and start <= ch <= end for ch in issue["chapters"])
+            for issue in issues
+        )
+    )
+
+
+def _cache_hit(output: Path, key: str, start: int, end: int, *, final: bool = False) -> dict | None:
+    cached = load_json(output)
+    if cached.get("input_sha256") == key and _completed(cached, start, end, final=final):
+        return cached
+    return None
+
+
+def local_scan_ready(scan: dict, start: int, end: int) -> bool:
+    count = end - start + 1
+    return (
+        scan.get("status") == "completed" and scan.get("range") == f"{start}-{end}"
+        and scan.get("total_chapters") == count
+        and scan.get("final_ok_count") == scan.get("review_ok_count") == scan.get("outline_ok_count") == count
+        and scan.get("severity_counts", {}).get("critical") == 0
+        and not any(item["severity"] == "critical" for item in scan["issues"])
+    )
+
+
+def _report_digest(scan: dict, segments: list[dict], volumes: list[dict], final: dict) -> str:
+    # A repeated local scan of unchanged artifacts should not invalidate a completed review.
+    return _digest({k: v for k, v in scan.items() if k != "checked_at"}, segments, volumes, final)
+
+
+def current_publication_review(project: Path, config: dict) -> dict:
+    """Only a complete, current whole-book run can publish or issue repair instructions."""
+    total = int(config["total_chapters"])
+    folder = project / "reports/book_review"
+    manifest = load_json(folder / "manifest.json")
+    if (manifest.get("status") != "completed" or manifest.get("range") != f"1-{total}"
+            or manifest.get("scope") != "book"):
+        return {}
+    segment_ranges, volume_ranges = _review_ranges(config, 1, total)
+    if not (manifest.get("segments") == manifest.get("segment_completed") == len(segment_ranges)
+            and manifest.get("volumes") == manifest.get("volume_completed") == len(volume_ranges)):
+        return {}
+    scan = load_json(folder / "local_full_scan.json")
+    final = load_json(folder / "final_book_review.json")
+    segments = [load_json(folder / f"segments/segment_{s:04d}_{e:04d}.json") for s, e in segment_ranges]
+    volumes = [load_json(folder / f"volumes/volume_{s:04d}_{e:04d}.json") for s, e in volume_ranges]
+    if (manifest.get("reports_sha256") != _report_digest(scan, segments, volumes, final)
+            or not local_scan_ready(scan, 1, total) or not _completed(final, 1, total, final=True)
+            or _review_settings(config) != _review_settings(load_config(project))
+            or manifest.get("input_sha256") != _book_inputs(project, config, 1, total)):
+        return {}
+    return final
+
+
+def publication_approved(report: dict, config: dict) -> bool:
+    return (
+        _completed(report, 1, int(config["total_chapters"]), final=True)
+        and report["verdict"] == "通过发布"
+        and report["score"] >= float(config.get("book_reviewer", {}).get("min_score", 8.5))
+        and report.get("blocking_issues") == []
+    )
 
 
 def compact_text(text: str) -> str:
@@ -291,6 +429,10 @@ def local_full_scan(project: Path, total: int, min_score: float, start_ch: int =
         if missing:
             issues.append(make_issue("critical", "missing_artifact", [chapter], f"缺少产物: {', '.join(missing)}"))
             continue
+        status = statuses[chapter]
+        if not (status.final_ok and status.review_ok and status.outline_review_ok) or _pending_chapter(project, chapter):
+            issues.append(make_issue("critical", "chapter_not_ready", [chapter],
+                                     "终稿、大纲审查或跨章状态尚未就绪", status.failed_reason))
 
         text = paths["final"].read_text(encoding="utf-8", errors="ignore")
         final_texts[chapter] = text
@@ -300,6 +442,9 @@ def local_full_scan(project: Path, total: int, min_score: float, start_ch: int =
         outline_review = load_json(paths["outline_review"])
         score = review.get("overall_score")
         outline_score = outline_review.get("overall_score")
+        if (outline.get("chapter_number") != chapter or outline_review.get("chapter_number") != chapter
+                or type(outline_score) not in (int, float) or not 0 <= outline_score <= 10):
+            issues.append(make_issue("critical", "outline_mismatch", [chapter], "大纲或大纲审查章号、分数无效"))
         title = str(outline.get("title", "")).strip()
         digest = hashlib.sha256(compact_text(text).encode("utf-8")).hexdigest()
         hashes.setdefault(digest, []).append(chapter)
@@ -309,7 +454,7 @@ def local_full_scan(project: Path, total: int, min_score: float, start_ch: int =
 
         if not ok:
             issues.append(make_issue("critical", "final_quality", [chapter], f"终稿本地质量门失败: {grade}", ", ".join(text_issues)))
-        if not isinstance(score, (int, float)) or float(score) < min_score:
+        if type(score) not in (int, float) or not min_score <= score <= 10:
             issues.append(make_issue("critical", "review_score", [chapter], f"正文审查分未达标: {score}", f"门槛={min_score:g}"))
         if review.get("verdict") in {"需修改", "需重写"}:
             issues.append(make_issue("critical", "review_verdict", [chapter], f"正文审查结论异常: {review.get('verdict')}"))
@@ -329,8 +474,8 @@ def local_full_scan(project: Path, total: int, min_score: float, start_ch: int =
             "title": title,
             "words": length,
             "grade": grade,
-            "final_ok": ok,
-            "review_score": score,
+            "final_ok": status.final_ok,
+            "review_score": score if type(score) in (int, float) and 0 <= score <= 10 else None,
             "review_verdict": review.get("verdict"),
             "outline_score": outline_score,
             "text_issues": text_issues,
@@ -374,13 +519,15 @@ def local_full_scan(project: Path, total: int, min_score: float, start_ch: int =
     return {
         "status": "completed",
         "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "total_chapters": total,
+        "range": f"{start_ch}-{total}",
+        "total_chapters": total - start_ch + 1,
         "artifact_counts": {
             name: sum(1 for chapter in range(start_ch, total + 1) if chapter_paths(project, chapter)[name].exists())
             for name in ("outline", "outline_review", "draft", "review", "final")
         },
         "final_ok_count": sum(1 for status in statuses.values() if status.final_ok),
         "review_ok_count": sum(1 for status in statuses.values() if status.review_ok),
+        "outline_ok_count": sum(1 for status in statuses.values() if status.outline_review_ok),
         "total_words": sum(words),
         "average_words": round(sum(words) / len(words), 2) if words else 0,
         "min_words": min(words) if words else 0,
@@ -486,7 +633,7 @@ def select_key_chapters(project: Path, total: int, volumes: list[dict], max_full
     foreshadow_chapters: list[int] = []
     for chapter in range(1, total + 1):
         outline = load_json(chapter_paths(project, chapter)["outline"])
-        if str(outline.get("foreshadowing", "")).strip():
+        if parse_foreshadowing_field(outline.get("foreshadowing"))["planted"]:
             foreshadow_chapters.append(chapter)
     if foreshadow_chapters:
         sample_step = max(1, len(foreshadow_chapters) // 5)  # 最多取约5个伏笔章
@@ -538,18 +685,6 @@ def _sample_outlines_for_final(project: Path, total: int, max_chars: int = 20000
     return compact
 
 
-def _load_foreshadowing_ledger(project: Path, total: int) -> dict:
-    """从 reports/foreshadowing_ledger.json 读取权威伏笔台账，供终审判断回收情况。
-
-    优先用台账（包含 plant/resolve 章号、状态、类别），找不到则回退到空。
-    """
-    ledger_path = project / "reports" / "foreshadowing_ledger.json"
-    ledger = load_json(ledger_path)
-    if not ledger:
-        return {}
-    return ledger
-
-
 def _summarize_foreshadowing_ledger(ledger: dict, total: int) -> dict:
     """把伏笔台账压缩成终审可读的结构化摘要（统计 + 悬空线程明细）。"""
     threads = ledger.get("threads", [])
@@ -559,9 +694,9 @@ def _summarize_foreshadowing_ledger(ledger: dict, total: int) -> dict:
     # 重新统计，确保准确（台账 stats 可能陈旧）
     planted = [t for t in threads if isinstance(t, dict)]
     resolved = [t for t in planted if str(t.get("status", "")).lower() in {"resolved", "paid_off", "closed"}]
-    dangling = [t for t in planted if str(t.get("status", "")).lower() in {"planted", "open", "dangling", ""}]
+    dangling = [t for t in planted if str(t.get("status", "")).lower() not in {"resolved", "paid_off", "closed"}]
     # 悬空线程中按优先级排序，取最重要的 30 条供终审核查
-    priority_order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+    priority_order = {"critical": 0, "major": 1, "high": 1, "medium": 2, "minor": 3, "low": 3}
     dangling_sorted = sorted(
         dangling,
         key=lambda t: (priority_order.get(str(t.get("priority", "")).lower(), 9), int(t.get("planted_at", 9999))),
@@ -575,6 +710,9 @@ def _summarize_foreshadowing_ledger(ledger: dict, total: int) -> dict:
             "category": t.get("category", ""),
             "priority": t.get("priority", ""),
             "setup": str(t.get("setup", ""))[:160],
+            "status": t.get("status"),
+            "claimed_at": t.get("claimed_at"),
+            "unresolved_in_text": bool(t.get("unresolved_in_text")),
         })
     return {
         "planted_total": len(planted),
@@ -815,7 +953,7 @@ def _relationship_repair_targets_from_context(context: dict, total: int) -> list
             "evidence": evidence[:220],
             "acceptance": (
                 "在目标章或其后相邻章节补一次明确的关系动作：选择、照料、摊牌、误会解除或代价兑现；"
-                "正文中必须有可触摸物件/生活压力和潜台词对白，不能只用内心总结交代。"
+                "只处理有正文证据的矛盾，表现方式由场景决定。"
             ),
         })
     existing = {
@@ -899,31 +1037,10 @@ def build_whole_book_context(project: Path, total: int, volumes: list[dict], loc
     # 全书大纲采样（控制篇幅）
     all_outlines_compact = _sample_outlines_for_final(project, total)
 
-    # 权威伏笔台账：优先用 reports/foreshadowing_ledger.json（含 plant/resolve 状态），
-    # 这是让终审能"按 ID 核查回收"的关键。回退到大纲聚合仅作兜底。
-    ledger = _load_foreshadowing_ledger(project, total)
-    if ledger and ledger.get("threads"):
-        foreshadowing_summary = _summarize_foreshadowing_ledger(ledger, total)
-        foreshadowing_inventory: list[dict] = []
-        foreshadowing_total = foreshadowing_summary["planted_total"]
-    else:
-        # 兜底：从每章 foreshadowing 字段聚合（无 resolve 状态，质量较差）
-        foreshadowing_inventory = []
-        foreshadowing_total = 0
-        sample_step = max(1, total // 120)
-        for chapter in range(1, total + 1):
-            outline = load_json(chapter_paths(project, chapter)["outline"])
-            setup = str(outline.get("foreshadowing", "")).strip()
-            if not setup:
-                continue
-            foreshadowing_total += 1
-            if (chapter - 1) % sample_step != 0:
-                continue
-            foreshadowing_inventory.append({
-                "planted_at": chapter,
-                "setup": setup[:200],
-            })
-        foreshadowing_summary = None
+    # 大纲缺失标记、空数组和“本章无新增伏笔”都不能按新增伏笔计算。
+    ledger = rebuild_from_outlines(project, total_chapters=total)
+    foreshadowing_summary = _summarize_foreshadowing_ledger(ledger, total)
+    foreshadowing_total = foreshadowing_summary["planted_total"]
 
     # 节奏/重复信号：接入 build_outline_ledgers.py 产物，让终审能定位注水腰
     pacing_signals = _load_pacing_ledgers(project)
@@ -981,10 +1098,7 @@ def build_whole_book_context(project: Path, total: int, volumes: list[dict], loc
         "human_warmth_scan": human_warmth_scan,
         "key_chapter_count": len(key_chapters_fulltext),
     }
-    if foreshadowing_summary:
-        context["foreshadowing_ledger"] = foreshadowing_summary
-    else:
-        context["foreshadowing_inventory"] = foreshadowing_inventory
+    context["foreshadowing_ledger"] = foreshadowing_summary
     if pacing_signals:
         context["pacing_signals"] = pacing_signals
     if relationship_signals:
@@ -1010,18 +1124,12 @@ def ai_call(project: Path, config: dict, system: str, prompt: str, raw_name: str
         )
     except ReviewAIError as exc:
         return {"status": "failed", "error": str(exc)}
-    data = parse_json_response(raw)
-    data.setdefault("status", "completed" if data.get("status") not in {"parse_error", "invalid_shape"} else data.get("status"))
-    return data
+    return parse_json_response(raw)
 
 
-def segment_review(project: Path, config: dict, start: int, end: int, output: Path) -> dict:
-    if output.exists():
-        existing = load_json(output)
-        if existing.get("status") == "completed":
-            return existing
+def segment_review(project: Path, config: dict, start: int, end: int, output: Path, *, force: bool = False) -> dict:
     chapters = [chapter_review_context(project, chapter) for chapter in range(start, end + 1)]
-    system = """你是长篇中文网络小说的资深总编，负责10章连续剧情审查。
+    system = """你是长篇中文网络小说的资深总编，负责连续剧情审查。
 重点发现跨章问题，而不是重复逐章评分。必须输出合法JSON，不使用Markdown。
 严重度仅使用critical/major/minor。证据必须指明章节。"""
     prompt = f"""审查第{start}-{end}章的连续剧情资料：
@@ -1046,6 +1154,9 @@ def segment_review(project: Path, config: dict, start: int, end: int, output: Pa
   "issues":[{{"severity":"critical/major/minor","chapters":[章节号],"category":"类别","detail":"问题","evidence":"证据","suggestion":"修订建议"}}]
 }}
 issues最多8条，只保留有明确跨章证据的问题；所有字符串保持紧凑。"""
+    key = _digest(_review_settings(config), _chapter_inputs(project, start, end), system, prompt)
+    if not force and (cached := _cache_hit(output, key, start, end)):
+        return cached
     result = ai_call(project, config, system, prompt, f"book_segment_{start:04d}_{end:04d}")
     if result.get("status") == "completed" and str(result.get("range", "")) != f"{start}-{end}":
         result = {
@@ -1055,16 +1166,14 @@ issues最多8条，只保留有明确跨章证据的问题；所有字符串保�
         }
     result["start"] = start
     result["end"] = end
+    result["input_sha256"] = key
     atomic_json(output, result)
     return result
 
 
-def volume_review(project: Path, config: dict, start: int, end: int, segments: list[dict], output: Path) -> dict:
-    if output.exists():
-        existing = load_json(output)
-        if existing.get("status") == "completed":
-            return existing
-    system = """你是长篇网络小说卷级主编。根据连续5个十章审查结果，评估整卷结构。
+def volume_review(project: Path, config: dict, start: int, end: int, segments: list[dict], output: Path,
+                  *, force: bool = False) -> dict:
+    system = """你是长篇网络小说卷级主编。根据连续的分段审查结果，评估整卷结构。
 必须输出合法JSON，不使用Markdown；问题必须指明章节范围。"""
     prompt = f"""审查第{start}-{end}章卷级结构：
 {json.dumps(segments, ensure_ascii=False)}
@@ -1082,6 +1191,9 @@ def volume_review(project: Path, config: dict, start: int, end: int, segments: l
   "issues":[{{"severity":"critical/major/minor","chapters":[章节号],"category":"类别","detail":"问题","evidence":"证据","suggestion":"修订建议"}}]
 }}
 issues最多10条，只保留影响整卷结构的问题；所有字符串保持紧凑。"""
+    key = _digest(_review_settings(config), system, prompt)
+    if not force and (cached := _cache_hit(output, key, start, end)):
+        return cached
     result = ai_call(project, config, system, prompt, f"book_volume_{start:04d}_{end:04d}")
     if result.get("status") == "completed" and str(result.get("range", "")) != f"{start}-{end}":
         result = {
@@ -1091,17 +1203,12 @@ issues最多10条，只保留影响整卷结构的问题；所有字符串保持
         }
     result["start"] = start
     result["end"] = end
+    result["input_sha256"] = key
     atomic_json(output, result)
     return result
 
 
 def final_review(project: Path, config: dict, local_scan: dict, volumes: list[dict], output: Path, *, force: bool = False) -> dict:
-    # 缓存复用：终审输出已存在且 force=False 时直接复用，避免每次都跑 3 轮 LLM
-    if output.exists() and not force:
-        cached = load_json(output)
-        if cached.get("status") == "completed" and cached.get("score") is not None:
-            log(project, "终审已有缓存且未要求 force，直接复用")
-            return cached
     total = int(local_scan.get("total_chapters", 0)) or int(config.get("total_chapters", 0))
     review_cfg = config.get("book_reviewer", {})
     max_full = int(review_cfg.get("max_full_chapters", 16) or 16)
@@ -1133,19 +1240,12 @@ def final_review(project: Path, config: dict, local_scan: dict, volumes: list[di
 ## 全书剧情骨架（逐章大纲摘要采样，字段：ch=章号/t=标题/s=摘要/f=伏笔/b=结构功能节拍）
 {json.dumps(context["all_outlines_compact"], ensure_ascii=False)}
 """
-    # 权威伏笔台账（含悬空线程明细）优先于旧式采样清单
-    if context.get("foreshadowing_ledger"):
-        ledger = context["foreshadowing_ledger"]
-        prompt += f"""
+    ledger = context["foreshadowing_ledger"]
+    prompt += f"""
 ## 全书伏笔台账（权威数据，含回收状态与悬空明细）
 全书共 {ledger['planted_total']} 条伏笔，已回收 {ledger['resolved_total']} 条，悬空 {ledger['dangling_total']} 条。
 悬空线程明细（按优先级，已截断到 30 条，请逐条判断是否构成烂尾）：
 {json.dumps(ledger['dangling_detail'], ensure_ascii=False)}
-"""
-    else:
-        prompt += f"""
-## 全书伏笔清单（全书共 {context["foreshadowing_total"]} 条，此处为均匀采样，请判断哪些已回收、哪些悬空）
-{json.dumps(context.get("foreshadowing_inventory", [])[:60], ensure_ascii=False)}
 """
     if context.get("pacing_signals"):
         prompt += f"""
@@ -1156,11 +1256,6 @@ def final_review(project: Path, config: dict, local_scan: dict, volumes: list[di
         prompt += f"""
 ## 人物温度与关系欠账轨迹（来自 chapters/relationship_states，用于判断人情味是否跨章延续）
 {json.dumps(context["relationship_signals"], ensure_ascii=False)}
-"""
-    if context.get("human_warmth_scan"):
-        prompt += f"""
-## 烟火气连续性本地扫描（生活物件/问句对白/配角主动选择的连续缺失信号）
-{json.dumps(context["human_warmth_scan"], ensure_ascii=False)}
 """
     prompt += f"""
 ## 卷级审查发现（结构参考，非评分主依据）
@@ -1177,13 +1272,13 @@ def final_review(project: Path, config: dict, local_scan: dict, volumes: list[di
 4. pacing_curve 节奏曲线（权重15%）：高潮分布是否合理？是否存在注水腰/烂尾？
 5. world_consistency 世界观自洽（权重10%）：力量体系/规则/设定前后是否矛盾？
 6. ending_satisfaction 结局满意度（权重10%）：是否兑现读者期待？有无强行收束？
-7. emotional_resonance 情感共鸣（权重10%）：整本情感张力？关系欠账是否有回声和收束？是否连续缺少生活物件、问句对白或配角主动选择？是否有记忆点？
+7. emotional_resonance 情感共鸣（权重10%）：整本情感张力？关系欠账是否有回声和收束？不按物件或问句数量评分。是否有记忆点？
 8. overall_readability 整体可读性（权重5%）：通读体验？是否有大量水文？
 
 最终 score 是 8 维度的【加权综合分】（不是简单平均），请自行按权重计算。
 【重要】score 不要参考 score_distribution 中的逐章均分——那是单章审查口径，不是整本质量。
-【重要】若伏笔台账显示悬空线程已被回收（在关键章节原文或大纲中找到兑现），应判定为已回收而非悬空——
-不要因台账 status 字段未更新就盲目扣分，以正文/大纲实际证据为准。
+【重要】大纲中的回收计划不等于兑现。若台账有遗漏，请引用终稿原句及章节号核实，
+未读到相关正文时标注待核实，不得仅据大纲、地点或人物重现判定回收。
 
 只输出：
 {{
@@ -1219,7 +1314,12 @@ def final_review(project: Path, config: dict, local_scan: dict, volumes: list[di
 }}
 issues最多15条，只保留最重要且有全书证据的问题；不要把格式问题擅自升级为critical。"""
 
+    key = _digest(_review_settings(config), system, prompt, volumes)
+    if not force and (cached := _cache_hit(output, key, 1, total, final=True)):
+        return cached
     result = ai_call(project, config, system, prompt, "book_final_review")
+    result.setdefault("range", f"1-{total}")
+    result["input_sha256"] = key
     # 兜底：若 AI 未返回 dimension_scores，补一个空结构，保证下游 schema 稳定
     if isinstance(result, dict) and "score" in result and not result.get("dimension_scores"):
         result["dimension_scores"] = {}
@@ -1230,7 +1330,6 @@ issues最多15条，只保留最重要且有全书证据的问题；不要把格
             result["relationship_repair_targets"] = fallback_targets
         elif fallback_targets and not targets:
             result["relationship_repair_targets"] = fallback_targets
-    atomic_json(output, result)
     return result
 
 
@@ -1426,12 +1525,14 @@ def main() -> int:
     project = resolve_project_dir(args.project)
     config = load_config(project)
     config_total = int(config.get("total_chapters", 0))
-    # 支持范围参数：未生成全本正文时，只审已有章节验证终审分数
-    start_ch = args.start if args.start > 0 else 1
-    total = args.end if args.end > 0 else config_total
-    min_score = float(config.get("reviewer", {}).get("min_score", 8.5))
+    start_ch = args.start or 1
+    total = args.end or config_total
+    if not 1 <= start_ch <= total <= config_total:
+        parser.error(f"章节范围必须满足 1 <= start <= end <= {config_total}")
+    min_score = review_quality_settings(config)["review_min_score"]
     # 范围模式：用独立报告目录，避免覆盖全本终审结果
-    if start_ch != 1 or total != config_total:
+    partial = start_ch != 1 or total != config_total
+    if partial:
         reports = project / "reports" / f"book_review_{start_ch:04d}_{total:04d}"
         log(project, f"范围终审模式: 第{start_ch}-{total}章 (全本{config_total}章)，报告写入独立目录")
     else:
@@ -1440,8 +1541,24 @@ def main() -> int:
     volumes_dir = reports / "volumes"
     reports.mkdir(parents=True, exist_ok=True)
 
-    log(project, f"开始整本终审: {start_ch}-{total}章")
+    log(project, f"开始审查: {start_ch}-{total}章")
     local_path = reports / "local_full_scan.json"
+    manifest_path = reports / "manifest.json"
+    segment_ranges, volume_ranges = _review_ranges(config, start_ch, total)
+    manifest = {
+        "status": "incomplete",
+        "scope": "range" if partial else "book",
+        "range": f"{start_ch}-{total}",
+        "local_scan": str(local_path),
+        "segments": len(segment_ranges),
+        "segment_completed": 0,
+        "volumes": len(volume_ranges),
+        "volume_completed": 0,
+    }
+    if not args.local_only:
+        # Invalidate the success marker before a new run. Interrupted jobs can still reuse valid layers.
+        atomic_json(manifest_path, manifest)
+        manifest["input_sha256"] = _book_inputs(project, config, start_ch, total)
     local_scan = local_full_scan(project, total, min_score, start_ch=start_ch)
     atomic_json(local_path, local_scan)
     log(project, f"本地全量扫描完成: issues={len(local_scan['issues'])}")
@@ -1449,8 +1566,15 @@ def main() -> int:
     if args.local_only:
         return 0
 
+    def incomplete(reason: str) -> int:
+        log(project, reason)
+        atomic_json(manifest_path, {**manifest, "error": reason})
+        return 1
+
+    if not local_scan_ready(local_scan, start_ch, total):
+        return incomplete("存在未就绪章节或确定性严重错误，停止分层审查，详见 local_full_scan.json")
+
     workers = args.workers or int(config.get("book_reviewer", {}).get("workers", 5) or 5)
-    segment_ranges = [(start, min(total, start + 9)) for start in range(start_ch, total + 1, 10)]
     segments: dict[int, dict] = {}
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
         futures = {
@@ -1461,6 +1585,7 @@ def main() -> int:
                 start,
                 end,
                 segments_dir / f"segment_{start:04d}_{end:04d}.json",
+                force=args.force,
             ): (start, end)
             for start, end in segment_ranges
         }
@@ -1472,9 +1597,10 @@ def main() -> int:
                 segments[start] = {"status": "failed", "start": start, "end": end, "error": str(exc)}
             log(project, f"分段审查完成: {start}-{end} status={segments[start].get('status')}")
     segment_list = [segments[start] for start, _ in segment_ranges]
+    manifest["segment_completed"] = sum(_completed(segments[s], s, e) for s, e in segment_ranges)
+    if manifest["segment_completed"] != len(segment_ranges):
+        return incomplete("分段审查不完整或契约无效，停止卷级审查")
 
-    volume_size = 50
-    volume_ranges = [(start, min(total, start + volume_size - 1)) for start in range(start_ch, total + 1, volume_size)]
     volumes: dict[int, dict] = {}
     with ThreadPoolExecutor(max_workers=min(max(1, workers), 5)) as executor:
         futures = {}
@@ -1488,6 +1614,7 @@ def main() -> int:
                 end,
                 selected,
                 volumes_dir / f"volume_{start:04d}_{end:04d}.json",
+                force=args.force,
             )] = (start, end)
         for future in as_completed(futures):
             start, end = futures[future]
@@ -1497,25 +1624,34 @@ def main() -> int:
                 volumes[start] = {"status": "failed", "start": start, "end": end, "error": str(exc)}
             log(project, f"卷级审查完成: {start}-{end} status={volumes[start].get('status')}")
     volume_list = [volumes[start] for start, _ in volume_ranges]
+    manifest["volume_completed"] = sum(_completed(volumes[s], s, e) for s, e in volume_ranges)
+    if manifest["volume_completed"] != len(volume_ranges):
+        return incomplete("卷级审查不完整或契约无效，停止终评")
 
-    final_path = reports / "final_book_review.json"
-    final = final_review(project, config, local_scan, volume_list, final_path, force=args.force)
-    write_markdown_report(project, local_scan, segment_list, volume_list, final, reports / "final_book_review.md")
-    manifest = {
-        "status": "completed" if final.get("status") == "completed" else "incomplete",
-        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "range": f"{start_ch}-{total}",
-        "local_scan": str(local_path),
-        "segments": len(segment_list),
-        "segment_completed": sum(item.get("status") == "completed" for item in segment_list),
-        "volumes": len(volume_list),
-        "volume_completed": sum(item.get("status") == "completed" for item in volume_list),
-        "final_review": str(final_path),
-        "markdown_report": str(reports / "final_book_review.md"),
-    }
-    atomic_json(reports / "manifest.json", manifest)
-    log(project, f"整本终审完成({start_ch}-{total}): verdict={final.get('verdict')} score={final.get('score')}")
-    return 0 if manifest["status"] == "completed" else 1
+    final: dict = {}
+    if not partial:
+        final_path = reports / "final_book_review.json"
+        final = final_review(project, config, local_scan, volume_list, final_path, force=args.force)
+        if not _completed(final, 1, total, final=True):
+            return incomplete(f"终评未完成或结论不合法：{final.get('status')}")
+        final["blocking_issues"] = [issue for issue in collect_ai_issues(segment_list + volume_list + [final])
+                                    if issue["severity"] == "critical"]
+        manifest["final_review"] = str(final_path)
+        manifest["markdown_report"] = str(reports / "final_book_review.md")
+
+    if _book_inputs(project, load_config(project), start_ch, total) != manifest["input_sha256"]:
+        return incomplete("审查期间稿件、台账或配置已变更，请重新运行")
+    if partial:
+        # Whole-book prompts read chapter 1, the ending and global ledgers. Never run them on a slice.
+        atomic_json(reports / "range_review.json", {"segments": segment_list, "volumes": volume_list})
+    else:
+        atomic_json(final_path, final)
+        write_markdown_report(project, local_scan, segment_list, volume_list, final, reports / "final_book_review.md")
+    manifest.update(status="completed", generated_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+                    reports_sha256=_report_digest(local_scan, segment_list, volume_list, final))
+    atomic_json(manifest_path, manifest)
+    log(project, f"审查完成({start_ch}-{total})，报告目录：{reports}")
+    return 0
 
 
 if __name__ == "__main__":

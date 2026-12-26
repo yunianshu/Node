@@ -7,7 +7,10 @@ import sys
 import threading
 from pathlib import Path
 
-from core.outline_batch_lock import is_chapter_locked, unlock_chapters
+from tempfile import TemporaryDirectory
+
+from core import chapter_revision as revision
+from core.outline_batch_lock import is_chapter_locked
 from core.outline_quality_gate import aggregate_outline_reviews
 from core.workflow_state import (
     atomic_write_json,
@@ -22,9 +25,13 @@ _outline_review_budget_lock = threading.Lock()
 _outline_review_call_counts: dict[int, int] = {}
 
 
-def outline_gate_passed(rt, chapter: int) -> bool:
-    outline_file = outline_chapter_path(rt.NOVELS_DIR, chapter)
-    review_file = rt._outline_review_file(chapter)
+def outline_gate_passed(rt, chapter: int, *, base=None) -> bool:
+    base = base or rt.NOVELS_DIR
+    outline_file = outline_chapter_path(base, chapter)
+    review_file = base / "chapters/outline_review" / f"chapter_{chapter:04d}_review.json"
+    outline = rt._load_json_file(outline_file)
+    if not isinstance(outline, dict) or outline.get("chapter_number") != chapter:
+        return False
     if outline_file.exists() and review_file.exists():
         try:
             if review_file.stat().st_mtime + 0.5 < outline_file.stat().st_mtime:
@@ -35,7 +42,7 @@ def outline_gate_passed(rt, chapter: int) -> bool:
     _, _, _, ok = load_outline_review_status(
         review_file,
         min_score,
-        require_quality_gate=outline_quality_gate_config(rt)["enabled"],
+        require_quality_gate=outline_quality_gate_config(rt)["enabled"], expected_chapter=chapter,
     )
     return ok
 
@@ -296,17 +303,49 @@ def _write_outline_feedback(
 
 
 def process_outline_gate(rt, chapter: int, *, push_on_failure: bool = True, initial_feedback: Path | None = None) -> bool:
-    if is_chapter_locked(rt.NOVELS_DIR, chapter):
-        if initial_feedback is None:
-            rt.log(f"[Coordinator] 第{chapter}章所在25章批次已锁定，跳过修订")
-            return outline_gate_passed(rt, chapter)
-        unlocked = unlock_chapters(rt.NOVELS_DIR, [chapter])
-        rt.log(f"[Coordinator] 应用修订反馈前解锁批次: {unlocked}")
+    project = rt.NOVELS_DIR
+    pending = revision.pending_path(project, chapter)
+    if initial_feedback is None:
+        if pending.exists():
+            try:
+                revision.load_pending(project, chapter)
+                return True  # 正文候选开写前再次用当前配置验证大纲门。
+            except (ValueError, OSError) as exc:
+                rt.log(f"[Coordinator] {exc}")
+                return False
+        if outline_gate_passed(rt, chapter):
+            rt.log(f"[Coordinator] 第{chapter}章大纲和大纲审已通过，跳过")
+            return True
+        if is_chapter_locked(project, chapter):
+            rt.log(f"[Coordinator] 第{chapter}章批次已锁定，需显式修订反馈")
+            return False
 
-    if initial_feedback is None and outline_chapter_path(rt.NOVELS_DIR, chapter).exists() and outline_gate_passed(rt, chapter):
-        rt.log(f"[Coordinator] 第{chapter}章大纲和大纲审已通过，跳过")
+    expected = revision.fingerprint(project, chapter)
+    before = revision.baseline(project, chapter)
+    has_text = any(value and not key.startswith(("chapters/outline/", "chapters/outline_review/"))
+                   for key, value in before.items())
+    with TemporaryDirectory(prefix="outline-", dir=project / "reports") as tmp:
+        base = Path(tmp)
+        outline = outline_chapter_path(base, chapter)
+        review = base / "chapters/outline_review" / f"chapter_{chapter:04d}_review.json"
+        outline.parent.mkdir(parents=True)
+        review.parent.mkdir(parents=True)
+        if not _evaluate_outline(rt, chapter, push_on_failure, initial_feedback, base, outline, review):
+            return False
+        if has_text:
+            if revision.baseline(project, chapter) != before:
+                rt.log(f"[Coordinator] 第{chapter}章原稿已变更，停止返修")
+                return False
+            rt._record_revision_baseline(chapter, reason="候选大纲过审，原稿保留至正文及派生状态通过")
+            atomic_write_json(pending, {"chapter": chapter, "baseline": before,
+                                        "outline": rt._load_json_file(outline), "review": rt._load_json_file(review)})
+        else:
+            revision.publish(project, base, chapter, expected, full=False)
+            build_ledgers(project)
         return True
 
+
+def _evaluate_outline(rt, chapter, push_on_failure, initial_feedback, base, outline, review):
     max_rounds = int(rt.CONFIG.get("coordinator", {}).get("outline_analysis_rounds", 3) or 3)
     attempts_per_round = int(rt.CONFIG.get("coordinator", {}).get("outline_attempts_per_round", 3) or 3)
     reviews: list[dict] = []
@@ -326,8 +365,8 @@ def process_outline_gate(rt, chapter: int, *, push_on_failure: bool = True, init
 
         for attempt in range(1, attempts_per_round + 1):
             rt.log(f"[Coordinator] 第{chapter}章大纲生成/初审 {round_no}.{attempt}")
-            existing_review = rt._load_json_file(rt._outline_review_file(chapter))
-            if existing_review and base_feedback is None:
+            existing_review = rt._load_json_file(review if review.exists() else rt._outline_review_file(chapter))
+            if isinstance(existing_review, dict) and existing_review and base_feedback is None:
                 reviews.append(rt._review_feedback(existing_review, chapter, "outline", round_no, attempt))
                 feedback_file = _write_outline_feedback(
                     rt,
@@ -337,16 +376,18 @@ def process_outline_gate(rt, chapter: int, *, push_on_failure: bool = True, init
                     base_feedback=base_feedback,
                 )
                 rt.log(f"[Coordinator] 第{chapter}章读取现有大纲审查意见，反馈给本次修订: {feedback_file}")
-            rt._drop_text_artifacts(chapter, reason="大纲正在修订")
-            rt._safe_unlink(rt._outline_review_file(chapter))
+            rt._safe_unlink(review)
+            rt._safe_unlink(outline)
 
-            args = ["--chapter", str(chapter)]
+            args = ["--chapter", str(chapter), "--candidate-file", str(outline)]
             if feedback_file:
                 args += ["--review-feedback", str(feedback_file)]
             if len(reviews) >= 8:
                 args.append("--rescue")
                 rt.log(f"[Coordinator] 第{chapter}章大纲累计失败{len(reviews)}次，启用卡章救援模式")
-            if rt.run_script("outliner.py", *args) != 0:
+            rc = rt.run_script("outliner.py", *args)
+            generated = rt._load_json_file(outline)
+            if rc != 0 or not isinstance(generated, dict) or generated.get("chapter_number") != chapter:
                 reviews.append({
                     "chapter": chapter,
                     "status": "outliner_failed",
@@ -366,11 +407,11 @@ def process_outline_gate(rt, chapter: int, *, push_on_failure: bool = True, init
             rc, review_data = run_outline_review_rounds(
                 rt,
                 chapter,
-                outline_chapter_path(rt.NOVELS_DIR, chapter),
-                rt._outline_review_file(chapter),
+                outline,
+                review,
                 repair_feedback=feedback_file,
             )
-            if rc != 0:
+            if rc != 0 or not isinstance(review_data, dict):
                 reviews.append({
                     "chapter": chapter,
                     "status": "outline_reviewer_failed",
@@ -388,8 +429,7 @@ def process_outline_gate(rt, chapter: int, *, push_on_failure: bool = True, init
                 continue
 
             reviews.append(rt._review_feedback(review_data, chapter, "outline", round_no, attempt))
-            if outline_gate_passed(rt, chapter):
-                build_ledgers(rt.NOVELS_DIR)
+            if outline_gate_passed(rt, chapter, base=base):
                 rt.log(f"[Coordinator] 第{chapter}章大纲初审通过")
                 return True
             if review_data.get("review_budget", {}).get("exhausted") is True:
@@ -456,25 +496,14 @@ def _extract_later_overlap_chapter(chapter: int, report: dict) -> int | None:
     return None
 
 
-def drop_outline_artifacts(rt, chapter: int) -> None:
-    outline_file = outline_chapter_path(rt.NOVELS_DIR, chapter)
-    review_file = rt._outline_review_file(chapter)
-    if outline_file.exists():
-        outline_file.unlink()
-        rt.log(f"[Coordinator] 删除第{chapter}章大纲，准备按后章重叠规则重写")
-    if review_file.exists():
-        review_file.unlink()
-        rt.log(f"[Coordinator] 删除第{chapter}章大纲审查报告，准备按后章重叠规则重写")
-    rt._drop_text_artifacts(chapter, reason="大纲已排除/重写")
-
-
-def repair_later_overlap(rt, chapter: int, report: dict) -> int | None:
-    overlap_chapter = _extract_later_overlap_chapter(chapter, report)
-    if overlap_chapter is None:
+def repair_later_overlap(rt, chapter: int, report: dict, end: int) -> int | None:
+    target = _extract_later_overlap_chapter(chapter, report)
+    if target is None or target > end or is_chapter_locked(rt.NOVELS_DIR, target):
         return None
-    drop_outline_artifacts(rt, overlap_chapter)
-    rt.log(f"[Coordinator] 第{chapter}章审查指向第{overlap_chapter}章存在重叠，已先排除后章，后续将修订第{overlap_chapter}章大纲")
-    return overlap_chapter
+    if any(revision.baseline(rt.NOVELS_DIR, target).values()):
+        rt.log(f"[Coordinator] 第{chapter}章与第{target}章重叠，保留已有版本，请检查返修范围")
+        return None
+    return target if process_outline_gate(rt, target, push_on_failure=False) else None
 
 
 def ensure_outline_lookahead(rt, chapter: int, end: int, lookahead: int) -> tuple[bool, int | None]:
@@ -646,11 +675,7 @@ def _human_warmth_repair_issues_from_local_scan(local_scan: dict, total: int, li
         target = chapters[-1] if len(chapters) >= 2 else chapters[0]
         detail = str(issue.get("detail", "")).strip()
         evidence = str(issue.get("evidence", "")).strip()
-        suggestion = (
-            "本章必须补一个能打断连续空泛感的烟火气场景：至少包含可触摸生活物件、"
-            "一句带问句或试探意味的对白、一个配角主动选择；这些元素必须推动剧情或关系变化，"
-            "不能只作为环境描写。"
-        )
+        suggestion = "复核场景是否有具体生活处境；只修正有证据的问题，不要求增加问句、配角或物件。"
         assigned.setdefault(target, []).append({
             "severity": issue.get("severity", "major"),
             "category": "human_warmth_streak_repair",
@@ -682,9 +707,6 @@ def repair_book_relationship_targets(rt, round_no: int = 1) -> list[int]:
     if not targets:
         return []
 
-    unlocked = unlock_chapters(rt.NOVELS_DIR, targets)
-    if unlocked:
-        rt.log(f"[Coordinator] 关系线终审修复前已解锁批次: {unlocked}")
     rt.log(f"[Coordinator] 终审关系线问题回灌到大纲门: {targets}")
     repaired: list[int] = []
     for chapter in targets:
@@ -700,7 +722,6 @@ def repair_book_relationship_targets(rt, round_no: int = 1) -> list[int]:
         if not process_outline_gate(rt, chapter, push_on_failure=False, initial_feedback=feedback):
             rt.log(f"[Coordinator] 第{chapter}章应用关系线终审反馈后仍未通过逐章大纲门")
             break
-        rt._drop_text_artifacts(chapter, reason="整本终审关系线修复目标已回灌大纲，需重写正文")
         repaired.append(chapter)
     return repaired
 
@@ -719,9 +740,6 @@ def repair_book_human_warmth_streaks(rt, round_no: int = 1) -> list[int]:
     if not targets:
         return []
 
-    unlocked = unlock_chapters(rt.NOVELS_DIR, targets)
-    if unlocked:
-        rt.log(f"[Coordinator] 烟火气连续性修复前已解锁批次: {unlocked}")
     rt.log(f"[Coordinator] 终审烟火气连续性问题回灌到大纲门: {targets}")
     repaired: list[int] = []
     for chapter in targets:
@@ -737,6 +755,5 @@ def repair_book_human_warmth_streaks(rt, round_no: int = 1) -> list[int]:
         if not process_outline_gate(rt, chapter, push_on_failure=False, initial_feedback=feedback):
             rt.log(f"[Coordinator] 第{chapter}章应用烟火气连续性反馈后仍未通过逐章大纲门")
             break
-        rt._drop_text_artifacts(chapter, reason="整本终审烟火气连续性修复目标已回灌大纲，需重写正文")
         repaired.append(chapter)
     return repaired

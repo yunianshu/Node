@@ -22,7 +22,7 @@ from core.novel_config import load_config, resolve_project_dir
 from core.workflow_state import atomic_write_json, outline_chapter_path
 from core.json_repair import fix_inner_quotes, fix_truncated_json
 from core.foreshadowing_ledger import (
-    dangling_threads, ledger_path, rebuild_from_outlines, resolve_thread, save_ledger,
+    dangling_threads, ledger_path, parse_foreshadowing_field, rebuild_from_outlines, save_ledger,
 )
 
 
@@ -106,7 +106,7 @@ def generate_resolution_patch(project: Path, config: dict, thread: dict,
 def apply_patch(project: Path, patch: dict) -> bool:
     """把补丁增量写回 target_chapter 的大纲 JSON。返回是否成功。"""
     target = int(patch.get("target_chapter", 0) or 0)
-    if target <= 0:
+    if target <= 0 or (project / "chapters/final" / f"chapter_{target:04d}.txt").exists():
         return False
     path = outline_chapter_path(project, target)
     if not path.exists():
@@ -126,8 +126,10 @@ def apply_patch(project: Path, patch: dict) -> bool:
         outline["key_events"] = events
     update = str(patch.get("foreshadowing_update", "")).strip()
     if update:
-        existing = str(outline.get("foreshadowing", "")).strip()
-        outline["foreshadowing"] = (existing + "\n" + update).strip() if existing else update
+        existing = outline.get("foreshadowing", [])
+        items = existing if isinstance(existing, list) else [existing]
+        if update not in items:
+            outline["foreshadowing"] = [item for item in items if item] + [update]
     atomic_write_json(path, outline)
     return True
 
@@ -135,24 +137,17 @@ def apply_patch(project: Path, patch: dict) -> bool:
 def patch_outline_from_thread(project: Path, config: dict, thread: dict,
                               total_chapters: int) -> bool:
     """生成并应用一条回收补丁。成功返回 True。"""
+    target = min(int(thread.get("must_resolve_by") or total_chapters), total_chapters)
+    if (project / "chapters/final" / f"chapter_{target:04d}.txt").exists():
+        return False
     patch = generate_resolution_patch(project, config, thread, total_chapters)
-    if patch.get("status") != "completed":
+    if patch.get("status") != "completed" or patch.get("target_chapter") != target:
         return False
-    if not apply_patch(project, patch):
+    # 只能添加回收计划。没有终稿和证据，补丁不得直接销账。
+    claims = parse_foreshadowing_field(patch.get("foreshadowing_update"))["resolved"]
+    if not any(tid == thread["id"] and note for tid, note in claims):
         return False
-    # 标记台账已回收（resolved_in_outline=True）
-    tid = thread.get("id")
-    ledger_path_file = ledger_path(project)
-    if ledger_path_file.exists():
-        try:
-            ledger = json.loads(ledger_path_file.read_text(encoding="utf-8"))
-            resolve_thread(ledger, tid, resolved_at=int(patch.get("target_chapter", 0) or 0),
-                           resolution=patch.get("resolution_summary", ""),
-                           resolved_in_outline=True)
-            save_ledger(project, ledger)
-        except Exception as exc:
-            pass
-    return True
+    return apply_patch(project, patch)
 
 
 def run_audit(project: Path, config: dict, *, apply_patches: bool,
@@ -172,7 +167,7 @@ def run_audit(project: Path, config: dict, *, apply_patches: bool,
             # 重新读取当前台账中的 dangling（每轮重建后刷新）
             ledger = rebuild_from_outlines(project, book_id=project.name, total_chapters=total)
             save_ledger(project, ledger)
-            still = dangling_threads(ledger)
+            still = [t for t in dangling_threads(ledger) if not t.get("claimed_at")]
             if not still:
                 break
             log(project, f"补丁轮 {rnd}/{max_rounds}，待处理 {len(still)} 条")
